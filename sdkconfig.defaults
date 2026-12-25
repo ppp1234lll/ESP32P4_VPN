@@ -1,0 +1,3 @@
+# ML353 uses the esp_modem AT command interface without a PPP network interface.
+CONFIG_ESP_MODEM_USE_PPP_MODE=n
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=12

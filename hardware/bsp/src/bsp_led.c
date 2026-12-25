@@ -7,6 +7,7 @@
 *    修改记录 :
 *        版本号   日期          作者     说明
 *        V1.0    2026-12-19   --       建立文件；ESP-IDF GPIO 实现，闪烁由 esp_timer 1ms 定时驱动
+*        V1.1    2026-12-25   --       启用电平回读，三路共用快慢闪烁逻辑，led 命令可启动和停止测试
 *********************************************************************************************************
 */
 #include "bsp_led.h"
@@ -15,6 +16,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include <stdio.h>
 
 /*
 	1、指示灯（共阳，低电平点亮）：
@@ -31,15 +33,14 @@
 #define FLICKER_TIME_Q          (200)
 #define FLICKER_TIME            (500)
 
-/* 指示灯状态变量*/
-typedef struct
-{
-    uint8_t gprs;
-    uint8_t lan;
-    uint8_t state;
-} led_flicker_t;
-
-led_flicker_t sg_ledflicker_t = {0};
+/* 模式和引脚按 LD_DEV 索引，定时器与 shell 共享。 */
+static const gpio_num_t s_led_pin[LD_NUM] = {
+    [LD_STATE] = STATE_GPIO_PIN,
+    [LD_GPRS]  = GPRS_GPIO_PIN,
+    [LD_LAN]   = LAN_GPIO_PIN,
+};
+static LED_STATUS s_led_mode[LD_NUM] = {LD_OFF, LD_OFF, LD_OFF};
+static portMUX_TYPE s_led_lock = portMUX_INITIALIZER_UNLOCKED;
 static esp_timer_handle_t s_led_timer = NULL;
 
 /*
@@ -69,7 +70,7 @@ void bsp_InitLed(void)
     /* configure led GPIO port */
     const gpio_config_t io_conf = {
         .pin_bit_mask = (1ULL << STATE_GPIO_PIN) | (1ULL << LAN_GPIO_PIN) | (1ULL << GPRS_GPIO_PIN),
-        .mode = GPIO_MODE_OUTPUT,
+        .mode = GPIO_MODE_INPUT_OUTPUT,       // 允许 gpio_get_level 回读实际引脚电平
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
@@ -99,28 +100,18 @@ void bsp_InitLed(void)
 */
 void led_control_function(LD_DEV dev, LED_STATUS state)
 {
-    switch(dev)
+    if ((unsigned)dev >= LD_NUM || (unsigned)state > LD_FLIC_Q)
     {
-        case LD_STATE:  // 系统运行指示灯
-            sg_ledflicker_t.state = state;
-            if((state == LD_ON) || (state == LD_OFF))
-                gpio_set_level(STATE_GPIO_PIN, (uint32_t)state);
-        break;
-
-        case LD_GPRS:  // 4G指示灯
-            sg_ledflicker_t.gprs = state;
-            if((state == LD_ON) || (state == LD_OFF))
-                gpio_set_level(GPRS_GPIO_PIN, (uint32_t)state);
-        break;
-
-        case LD_LAN:   // 有线指示灯
-            sg_ledflicker_t.lan = state;
-            if((state == LD_ON) || (state == LD_OFF))
-                gpio_set_level(LAN_GPIO_PIN, (uint32_t)state);
-        break;
-
-        default:        break;
+        return;
     }
+
+    taskENTER_CRITICAL(&s_led_lock);
+    s_led_mode[dev] = state;
+    if (state == LD_ON || state == LD_OFF)
+    {
+        gpio_set_level(s_led_pin[dev], state == LD_OFF);
+    }
+    taskEXIT_CRITICAL(&s_led_lock);
 }
 
 /*
@@ -133,39 +124,33 @@ void led_control_function(LD_DEV dev, LED_STATUS state)
 */
 void led_flicker_control_timer_function(void)
 {
-    static uint16_t count   = 0;
-    static uint16_t count3  = 0;
+    static uint16_t slow_count = 0;
+    static uint16_t fast_count = 0;
+    bool slow = ++slow_count >= FLICKER_TIME;
+    bool fast = ++fast_count >= FLICKER_TIME_Q;
 
-    count++;
-    if(count > FLICKER_TIME)
+    if (!slow && !fast)
     {
-        count = 0;
-        if(sg_ledflicker_t.gprs == LD_FLICKER)        /* 显示无线网络状态 */
-        {
-            gpio_set_level(GPRS_GPIO_PIN, !gpio_get_level(GPRS_GPIO_PIN));
-        }
-
-        if(sg_ledflicker_t.lan == LD_FLICKER)        /* 显示有线网络状态 */
-        {
-            gpio_set_level(LAN_GPIO_PIN, !gpio_get_level(LAN_GPIO_PIN));
-        }
-
-        if(sg_ledflicker_t.state == LD_FLICKER)     /* 系统状态灯 */
-        {
-            gpio_set_level(STATE_GPIO_PIN, !gpio_get_level(STATE_GPIO_PIN));
-        }
+        return;
+    }
+    if (slow)
+    {
+        slow_count = 0;
+    }
+    if (fast)
+    {
+        fast_count = 0;
     }
 
-    count3++;
-    if(count3 > FLICKER_TIME_Q)
+    taskENTER_CRITICAL(&s_led_lock);
+    for (int i = 0; i < LD_NUM; i++)
     {
-        count3 = 0;
-        if(sg_ledflicker_t.gprs == LD_FLIC_Q)        /* 显示无线网络状态 */
-            gpio_set_level(GPRS_GPIO_PIN, !gpio_get_level(GPRS_GPIO_PIN));
-
-        if(sg_ledflicker_t.lan == LD_FLIC_Q)        /* 显示有线网络状态 */
-            gpio_set_level(LAN_GPIO_PIN, !gpio_get_level(LAN_GPIO_PIN));
+        if ((slow && s_led_mode[i] == LD_FLICKER) || (fast && s_led_mode[i] == LD_FLIC_Q))
+        {
+            gpio_set_level(s_led_pin[i], !gpio_get_level(s_led_pin[i]));
+        }
     }
+    taskEXIT_CRITICAL(&s_led_lock);
 }
 
 /*
@@ -178,9 +163,10 @@ void led_flicker_control_timer_function(void)
 */
 void led_all_on(void)
 {
-    gpio_set_level(STATE_GPIO_PIN, 0);
-    gpio_set_level(LAN_GPIO_PIN, 0);
-    gpio_set_level(GPRS_GPIO_PIN, 0);
+    for (int i = 0; i < LD_NUM; i++)
+    {
+        led_control_function((LD_DEV)i, LD_ON);
+    }
 }
 
 /*
@@ -193,27 +179,31 @@ void led_all_on(void)
 */
 void led_all_off(void)
 {
-    gpio_set_level(STATE_GPIO_PIN, 1);
-    gpio_set_level(LAN_GPIO_PIN, 1);
-    gpio_set_level(GPRS_GPIO_PIN, 1);
+    for (int i = 0; i < LD_NUM; i++)
+    {
+        led_control_function((LD_DEV)i, LD_OFF);
+    }
 }
 
 /*
 *********************************************************************************************************
 *    函 数 名: led_test
-*    功能说明: led测试
+*    功能说明: 首次执行三灯同步闪烁，再次执行关闭。由定时器翻转，不阻塞命令行
 *    形    参: 无
 *    返 回 值: 无
 *********************************************************************************************************
 */
 void led_test(void)
 {
-    while(1)
+    taskENTER_CRITICAL(&s_led_lock);
+    bool stop = s_led_mode[LD_STATE] == LD_FLICKER && s_led_mode[LD_GPRS] == LD_FLICKER &&
+                s_led_mode[LD_LAN] == LD_FLICKER;
+    for (int i = 0; i < LD_NUM; i++)
     {
-        gpio_set_level(STATE_GPIO_PIN, !gpio_get_level(STATE_GPIO_PIN));
-        gpio_set_level(LAN_GPIO_PIN, !gpio_get_level(LAN_GPIO_PIN));
-        gpio_set_level(GPRS_GPIO_PIN, !gpio_get_level(GPRS_GPIO_PIN));
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        s_led_mode[i] = stop ? LD_OFF : LD_FLICKER;
+        gpio_set_level(s_led_pin[i], stop);
     }
+    taskEXIT_CRITICAL(&s_led_lock);
+    printf("LED: %s\r\n", stop ? "off" : "blinking, run led again to stop");
 }
 /******************************************  (END OF FILE) **********************************************/

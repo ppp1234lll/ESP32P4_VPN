@@ -1,2 +1,4 @@
 dependencies:
-  espressif/button: "^4.2.3"
+  espressif/button: ^4.2.3
+  espp/gps: ^1.6.0
+  espressif/usb_host_uvc: ^2.6.1
