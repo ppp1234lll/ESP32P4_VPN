@@ -1,8 +1,29 @@
 /*
 *********************************************************************************************************
-*    模块名称: ML353 4G 模组 AT 驱动
-*    功能说明: 使用 ML307 通用 AT 命令。原理图 TXD、RXD 以模组为参照，MCU 侧收发方向相反。
+*    模块名称: ML353 4G 模组 AT 驱动（基于 espressif/esp_modem 官方组件）
+*    功能说明: UART4，115200 8N1。DTE/DCE 由 esp_modem 创建，AT 文本指令走 esp_modem_command；
+*              平台/OTA/上传 TCP 业务走 PPP 方案：AT 阶段完成选卡/PDP 后切 esp_modem DATA 模式
+*              （ATD*99#），UART 承载 lwIP PPPoS 网口，业务经标准 lwIP socket 收发
+*              （ML353A AT 固件无 MIPOPEN 等 MIP socket 指令集）。
+*              原理图 TXD、RXD 以模组为参照，MCU 侧收发方向相反。
 *              Q6、Q10 反相，MCU 输出高电平时分别拉低模组 PWRKEY、RESET_N。
+*              双卡单待：外置卡 SIM1 接模组 USIM0（卡槽 0），贴片卡 SIM2 接模组 USIM1（卡槽 1），
+*              由 AT*SELECTSIMSLOT 选卡（AT+SINGLESIM 等价）；模组重启默认 CFUN=5，需主动设 CFUN=1。
+*    修改记录 :
+*        V1.0    2026-12-21   --       建立 ML353 驱动头文件（基础 AT 与状态查询接口）
+*        V1.5    2026-12-26   --       配套原生 UART4 驱动：声明 PDP 激活/去激活、MIP 链路开闭/收发、BSD 风格 socket 接口与 generation 接口
+*        V2.0    2026-12-28   --       改用 espressif/esp_modem 官方组件：新增 AT 流程追踪回调与模组信息快照接口，
+*                                      保持原有 ml353_* 业务接口签名不变
+*        V2.1    2026-12-28   --       双卡自动选择：先短窗口探测 SIM1（外置插卡/USIM0），不存在则回退
+*                                      SIM2（贴片卡/USIM1）；新增 ml353_auto_select_sim/ml353_get_sim_slot
+*        V2.2    2026-12-28   --       选卡存在性统一用 AT+CPIN? 判定；SIM1 不存在只切一次 SIM2 并驻留，
+*                                      后续重试只查 CPIN，绝不因 SIM 不存在反复切换卡槽
+*        V2.3    2026-12-28   --       PDP 激活改用 OneMO 支持的标准指令 AT+CGACT*（原 MIPCALL 非本模组指令）
+*        V2.4    2026-12-28   --       明确 ml353_get_signal 的 rssi/ber 可只取其一（另一传 NULL），与实现一致
+*        V2.5    2026-12-29   --       改走 PPP 方案：新增 ml353_ppp_start/stop/is_data_mode/is_up/get_ip，
+*                                      ml353_mip_open/send/read/close 改为 lwIP socket 语义（签名不变）
+*        V2.6    2026-12-29   --       明确 PPP 数据态下 AT 类接口语义：ml353_get_registration 返回缓存 CEREG，
+*                                      ml353_get_signal 返回 ESP_ERR_INVALID_STATE（UART 被 PPP 帧占用）
 *********************************************************************************************************
 */
 #ifndef DRIVERS_ML353_H
@@ -29,6 +50,10 @@
 #define ML353_PWRKEY_MS          2500
 #define ML353_RESET_MS           400
 #define ML353_AT_TIMEOUT_MS      2000
+#define ML353_SIM_SLOT_SIM1      0                  // SIM1 外置插卡（模组 USIM0），优先探测
+#define ML353_SIM_SLOT_SIM2      1                  // SIM2 贴片卡（模组 USIM1），SIM1 不存在时使用
+#define ML353_SIM_SLOT           ML353_SIM_SLOT_SIM1 /* 兼容旧宏：默认优先 SIM1 插卡 */
+#define ML353_APN_DEFAULT        "CMIOT"            // 移动物联卡 APN，与参考工程一致
 
 /* 在应用启动时初始化一次，开机和复位期间串行化所有 AT 请求。 */
 esp_err_t ml353_init(void);
@@ -39,10 +64,90 @@ esp_err_t ml353_reset(void);                     // 硬件复位并等待 AT 就
  * 多行响应以换行符分隔，缓冲区不足返回 ESP_ERR_INVALID_SIZE。同步命令期间可能混入主动上报。
  * 例如 ml353_at("AT+CGMM", buf, sizeof(buf), 2000)，不用于透传和等待 > 提示符的命令。 */
 esp_err_t ml353_at(const char *cmd, char *response, size_t size, uint32_t timeout_ms);
-esp_err_t ml353_sim_ready(bool *ready);          // AT+CPIN?
-esp_err_t ml353_get_signal(int *rssi, int *ber); // AT+CSQ，99 表示未知
-esp_err_t ml353_get_registration(int *stat);     // AT+CEREG?，1 本地注册，5 漫游注册
+esp_err_t ml353_select_sim(int slot);               // 手动切换卡槽（0=SIM1/USIM0，1=SIM2/USIM1）并驻留该槽
+int ml353_auto_select_sim(void);                    // AT+CPIN? 查 SIM1，不存在则切一次 SIM2 驻留；返回驻留卡槽号，失败 -1
+int ml353_get_sim_slot(void);                       // 查询当前实际使用的卡槽号（0=SIM1 插卡，1=SIM2 贴片卡，-1=未选）
+esp_err_t ml353_sim_ready(bool *ready, char *out, size_t size); // AT+CPIN?；out 可为 NULL,0，否则复制应答原文
+esp_err_t ml353_get_signal(int *rssi, int *ber); // AT+CSQ，99 表示未知；rssi/ber 可只取其一；PPP 数据态返回 ESP_ERR_INVALID_STATE
+esp_err_t ml353_get_registration(int *stat);     // AT+CEREG?，1 本地注册，5 漫游注册；PPP 数据态直接返回缓存 CEREG
 esp_err_t ml353_test(void);                      // 启动一次性自检任务
+
+/*
+ * TCP Socket 数据通道（PPP 数据模式 + lwIP socket）
+ * link 分配约定：0=4G 平台 TCP，1=4G OTA HTTP，2=隧道服务器长连接，3=4G 日志上传 HTTP
+ * 注：数据模式下 UART 由 PPP 帧占用，AT 指令一律被拒绝（需先 ml353_ppp_stop 回到命令模式）
+ */
+#define ML353_MIP_PLATFORM      0
+#define ML353_MIP_OTA           1
+#define ML353_MIP_TUNNEL        2
+#define ML353_MIP_UPLOAD        3
+#define ML353_MIP_MAX           4
+
+/* 激活 PDP（AT+CGACT? 查状态，未激活时先 CGDCONT 配 APN 再 CGACT=1,1），成功后缓存 PDP 状态 */
+esp_err_t ml353_pdp_activate(uint32_t timeout_ms);
+bool ml353_pdp_is_ready(void);
+void ml353_pdp_invalidate(void);                    /* 链路异常或模组重启后清除 PDP 缓存标志 */
+
+/* ---------------- PPP 数据通道（esp_modem DATA 模式 + lwIP PPPoS） ---------------- */
+/* 进入数据模式（ATE0 -> AT+CGDCONT -> ATD*99#）并等待 PPP 获取 IP；失败/超时返回非 ESP_OK */
+esp_err_t ml353_ppp_start(uint32_t timeout_ms);
+/* 关闭全部 link socket 并退回 AT 命令模式（+++ 转义）；复位/重拨/切有线/掉线重初始化前调用 */
+esp_err_t ml353_ppp_stop(void);
+/* 是否处于 PPP 数据模式（数据态 UART 不可发 AT） */
+bool ml353_ppp_is_data_mode(void);
+/* PPP 是否已获取 IP 且在线 */
+bool ml353_ppp_is_up(void);
+/* PPP 分配的本机 IP（未在线时返回 "--"） */
+const char *ml353_ppp_get_ip(void);
+
+/* TCP 打开：确保 PPP 在线后以 lwIP socket 非阻塞 connect 到 host:port（支持域名/IPv4），超时返回 ESP_ERR_TIMEOUT */
+esp_err_t ml353_mip_open(uint8_t link, const char *host, uint16_t port, uint32_t timeout_ms);
+/* TCP 发送：内部循环 send 直至整包发出，失败/超时置 link 断链并返回非 ESP_OK */
+esp_err_t ml353_mip_send(uint8_t link, const uint8_t *data, size_t len);
+/* TCP 关闭：close 对应 socket 并清除打开/断链标记 */
+int ml353_mip_close(uint8_t link);
+/* 读取指定 link 的已到达数据，超时无数据返回 0，参数错误返回 -1 */
+int ml353_sock_read(uint8_t link, uint8_t *buf, size_t max_len, uint32_t timeout_ms);
+/* 对端已断开、发送失败、PPP 掉线或已关闭时返回 1 */
+int ml353_sock_is_disconnected(uint8_t link);
+/* 模组重启代数（收到 +MATREADY 或执行硬件复位时递增），供上层链路发现模组重启并重初始化 */
+uint32_t ml353_get_generation(void);
+
+/* ------------------------- AT 流程追踪（供 Web 界面展示每个流程） ------------------------- */
+typedef enum
+{
+    ML353_TRACE_OK = 0,
+    ML353_TRACE_FAIL,
+    ML353_TRACE_TIMEOUT
+} ml353_trace_result_t;
+
+typedef void (*ml353_at_trace_cb_t)(uint32_t seq, const char *cmd, const char *rsp,
+                                    ml353_trace_result_t result, uint32_t time_ms);
+
+typedef struct
+{
+    char model[40];         // AT+CGMM
+    char firmware[40];      // AT+CGMR
+    char ccid[24];          // AT*ICCID?
+    char imei[20];          // AT+CGSN
+    char ip[20];            // AT+CGPADDR=1
+    char cclk[32];          // AT+CCLK?
+    int sim_slot;           // 当前卡槽 0/1
+    int csq;                // AT+CSQ RSSI，99 未知
+    int ber;                // AT+CSQ BER，99 未知
+    int cereg;              // AT+CEREG? stat
+    int mipcall;            // AT+CGACT? cid=1 状态，1 已激活
+    bool pdp_ready;         // PDP 缓存状态
+    uint32_t generation;    // +MATREADY/硬件复位代数
+    uint32_t reset_count;   // 软件触发硬件复位次数
+    uint32_t urc_count;     // 已处理 +MIPURC/+MATREADY 数
+    uint32_t at_seq;        // 已执行 AT 命令序号
+} ml353_info_t;
+
+/* 注册 AT 指令追踪回调（由业务层 gsm_flow_init 注册，驱动不反向依赖 tasks 组件） */
+void ml353_set_at_trace_cb(ml353_at_trace_cb_t cb);
+/* 读取驱动缓存的模组信息快照（不触发任何 AT 通信，可在 httpd 线程安全调用） */
+void ml353_get_info(ml353_info_t *info);
 
 #endif
 /******************************************  (END OF FILE) **********************************************/

@@ -2,13 +2,17 @@
 *********************************************************************************************************
 *    模块名称: SD 卡驱动模块
 *    功能说明: 卡座供电、插卡检测、SDMMC 挂载与 FAT 文件读写自检
+*    修改记录:
+*        V1.1    2026-12-26   --       移除 v6.1 才有的 voltage_stable_delay_us 字段，兼容 ESP-IDF v6.0，
+*                                      改在 LDO 使能后延时 1ms 保证电压稳定
+*        V1.2    2026-12-28   --       新增 sdcard_is_mounted() 与 sdcard_get_card_info()，供 Web SD存储页读取卡信息
 *********************************************************************************************************
 */
 #include "sdcard.h"
+#include <string.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
-#include <string.h>
 #include <unistd.h>
 #include "driver/sdmmc_host.h"
 #include "esp_check.h"
@@ -36,9 +40,9 @@ static esp_err_t sdcard_io_init(void)
         const esp_ldo_channel_config_t ldo = {
             .chan_id = SDCARD_IO_LDO_CHANNEL,
             .voltage_mv = 3300,
-            .voltage_stable_delay_us = 200,
         };
         ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo, &io_ldo), TAG, "LDO4 init failed");
+        vTaskDelay(pdMS_TO_TICKS(1)); /* 替代 v6.1 的 voltage_stable_delay_us=200us，确保电源稳定 */
     }
 
     const gpio_config_t power = {
@@ -180,6 +184,43 @@ esp_err_t sdcard_test(void)
     }
     ESP_RETURN_ON_FALSE(ok, ESP_FAIL, TAG, "Read/write test failed");
     ESP_LOGI(TAG, "Read/write test passed");
+    return ESP_OK;
+}
+/*
+*********************************************************************************************************
+*    函 数 名: sdcard_is_mounted
+*    功能说明: 查询 SD 卡是否已挂载文件系统（供 Web SD存储页判断）
+*    返 回 值: true 已挂载，false 未挂载
+*********************************************************************************************************
+*/
+bool sdcard_is_mounted(void)
+{
+    return (s_card != NULL);
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: sdcard_get_card_info
+*    功能说明: 读取已挂载 SD 卡的 RCA、CID 厂商/序列号、容量与卡类型（纯 C 摘要结构，不暴露 sdmmc 类型）
+*    形    参: info 输出结构体指针
+*    返 回 值: ESP_OK 成功；ESP_ERR_INVALID_ARG 指针为空；ESP_ERR_INVALID_STATE 未挂载
+*********************************************************************************************************
+*/
+esp_err_t sdcard_get_card_info(sdcard_card_info_t *info)
+{
+    if (info == NULL) return ESP_ERR_INVALID_ARG;
+    if (s_card == NULL) return ESP_ERR_INVALID_STATE;
+
+    memset(info, 0, sizeof(*info));
+    info->rca = s_card->rca;
+    info->mfg_id = (uint8_t)s_card->cid.mfg_id;
+    info->serial = (uint32_t)s_card->cid.serial;
+    memcpy(info->name, s_card->cid.name, 8);
+    info->name[8] = '\0';
+    uint64_t sectors = (uint64_t)((s_card->csd.capacity > 0) ? s_card->csd.capacity : 0);
+    uint64_t sec_sz = (uint64_t)((s_card->csd.sector_size > 0) ? s_card->csd.sector_size : 512);
+    info->capacity_bytes = sectors * sec_sz;
+    info->is_mmc = s_card->is_mmc ? 1U : 0U;
     return ESP_OK;
 }
 /******************************************  (END OF FILE) **********************************************/

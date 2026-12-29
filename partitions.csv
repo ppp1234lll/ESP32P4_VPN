@@ -7,5 +7,5 @@ phy_init, data, phy,      0x11000,  0x1000,
 ota_0,    app,  ota_0,    0x20000,  0x200000,
 ota_1,    app,  ota_1,    0x220000, 0x200000,
 nvs_cfg,  data, nvs,      0x420000, 0x20000,
-logs,     data, littlefs, 0x440000, 0x500000,
+logs,     data, fat,      0x440000, 0x500000,
 # 0x940000 - 0x1000000 (0x6C0000, 6.75MB) left unallocated as reserve

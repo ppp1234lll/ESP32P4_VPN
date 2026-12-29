@@ -7,6 +7,8 @@
 *    修改记录 :
 *        版本号   日期          作者     说明
 *        V1.0    2026-12-21   --       建立文件；从 main.c 独立出芯片信息打印，新增 bsp_print_chip_info()
+*        V1.1    2026-12-26   --       CHIP_ESP32S31 枚举加 #ifdef 保护；esp_psram_get_size 仅在 CONFIG_SPIRAM=1
+*                                      时调用，兼容 ESP-IDF v6.0 且未启用 PSRAM 的工程配置
 *********************************************************************************************************
 */
 #include "bsp_chip_info.h"
@@ -45,7 +47,9 @@ static const char *chip_model_name(esp_chip_model_t model)
         case CHIP_ESP32H21: return "ESP32-H21";
         case CHIP_ESP32H4:  return "ESP32-H4";
         case CHIP_ESP32P4:  return "ESP32-P4";
+#ifdef CHIP_ESP32S31
         case CHIP_ESP32S31: return "ESP32-S31";
+#endif
         default:            return "未知芯片";
     }
 }
@@ -143,7 +147,11 @@ void bsp_print_chip_info(void)
         printf("Flash 容量 : 读取失败\r\n");
     }
 
+#if CONFIG_SPIRAM
     psram_size = esp_psram_get_size();
+#else
+    psram_size = 0;
+#endif
     if (psram_size > 0)
     {
         printf("PSRAM 容量 : %u MB\r\n", (unsigned)(psram_size / (1024 * 1024)));

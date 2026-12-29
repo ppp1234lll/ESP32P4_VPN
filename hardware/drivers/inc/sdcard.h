@@ -9,6 +9,7 @@
 #define DRIVERS_SDCARD_H
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "driver/gpio.h"
 #include "esp_err.h"
 
@@ -23,6 +24,20 @@ esp_err_t sdcard_init(void);          // 初始化并挂载，无卡返回 ESP_E
 bool sdcard_is_inserted(void);        // 初始化检测脚后读取卡座状态，低电平表示有卡
 esp_err_t sdcard_deinit(void);        // 关闭所有文件后调用，卸载并关闭卡座电源
 esp_err_t sdcard_test(void);          // 临时文件写入、回读校验及清理
+
+/* 已挂载 SD 卡的只读摘要信息（供本地 Web“SD存储”页展示，不暴露 sdmmc 类型依赖） */
+typedef struct
+{
+    uint16_t rca;               // 相对卡地址
+    uint8_t  mfg_id;            // CID 厂商 ID (MID)
+    uint32_t serial;            // CID 产品序列号 (PSN)
+    char     name[9];           // CID 产品名（定长字符串）
+    uint64_t capacity_bytes;    // 卡物理容量（字节）
+    uint8_t  is_mmc;            // 1=MMC 卡，0=SD 卡
+} sdcard_card_info_t;
+
+bool sdcard_is_mounted(void);        // SD 卡当前是否已挂载（s_card 非空）
+esp_err_t sdcard_get_card_info(sdcard_card_info_t *info); // 读取已挂载卡信息，未挂载返回 ESP_ERR_INVALID_STATE
 
 #endif
 /******************************************  (END OF FILE) **********************************************/

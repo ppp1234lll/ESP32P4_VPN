@@ -6,6 +6,10 @@
 # Directory metadata
 .directory
 
+# Local editor history and assistant workspace data
+.history/
+.workbuddy/
+
 # Temporary files
 *~
 *.swp

@@ -4,11 +4,15 @@
 *    功能说明: 参考 ESP-IDF ethernet/basic 和微雪 11_ethernetbasic，使用内置 IEEE 802.3 PHY 驱动
 *    修改记录 :
 *        V1.0    2026-12-21   --       RMII、DHCP、链路事件及网关 Ping 测试
+*        V1.1    2026-12-26   --       新增 ethernet_get_netif / ethernet_get_eth_handle 供业务层 DHCP/Ping 使用
+*        V1.2    2026-12-28   --       删除 DHCP 客户端自动获取（初始化即关闭 DHCP，插拔网线不再重启 DHCP），
+*                                      新增 ethernet_set_static_ip / ethernet_set_mac_address 固定参数配置
 *********************************************************************************************************
 */
 #include "ethernet.h"
 #include <inttypes.h>
 #include <stdatomic.h>
+#include <string.h>
 #include "driver/gpio.h"
 #include "esp_check.h"
 #include "esp_eth.h"
@@ -55,7 +59,7 @@ static void print_link(void)
 /*
 *********************************************************************************************************
 *    函 数 名: ethernet_event
-*    功能说明: 仅处理本接口的事件。ESP-NETIF 负责插拔网线时的 DHCP 启停和地址更新。
+*    功能说明: 仅处理本接口的事件。固定 IP 模式下插拔网线由 ESP-NETIF 直接重发静态地址。
 *********************************************************************************************************
 */
 static void ethernet_event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -91,8 +95,8 @@ static void ethernet_event(void *arg, esp_event_base_t base, int32_t id, void *d
 /*
 *********************************************************************************************************
 *    函 数 名: ethernet_init
-*    功能说明: 初始化 TCP/IP 栈和默认事件循环，安装本板的 RMII 接口，启动 DHCP 客户端
-*    返 回 值: ESP_OK 表示网口已启动，获取地址后 ethernet_get_ip() 才返回 ESP_OK
+*    功能说明: 初始化 TCP/IP 栈和默认事件循环，安装本板的 RMII 接口，关闭 DHCP 客户端（固定 IP 模式）
+*    返 回 值: ESP_OK 表示网口已启动，下发固定 IP 并链路连通后 ethernet_get_ip() 返回 ESP_OK
 *********************************************************************************************************
 */
 esp_err_t ethernet_init(void)
@@ -138,6 +142,14 @@ esp_err_t ethernet_init(void)
     glue = esp_eth_new_netif_glue(s_eth);
     ESP_GOTO_ON_FALSE(glue, ESP_FAIL, fail, TAG, "Netif glue creation failed");
     ESP_GOTO_ON_ERROR(esp_netif_attach(s_netif, glue), fail, TAG, "Netif attach failed");
+
+    /* 固定 IP 模式：立即关闭 DHCP 客户端（dhcpc_status 置为 STOPPED，后续插拔网线事件不会再启动 DHCP） */
+    esp_err_t dhcp_ret = esp_netif_dhcpc_stop(s_netif);
+    if (dhcp_ret != ESP_OK && dhcp_ret != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED)
+    {
+        ESP_LOGW(TAG, "DHCP client stop warning: %s", esp_err_to_name(dhcp_ret));
+    }
+
     ESP_GOTO_ON_ERROR(esp_event_handler_instance_register(ETH_EVENT, ESP_EVENT_ANY_ID, ethernet_event,
                       NULL, &eth_handler), fail, TAG, "ETH event registration failed");
     ESP_GOTO_ON_ERROR(esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID, ethernet_event,
@@ -150,7 +162,7 @@ esp_err_t ethernet_init(void)
         (void)esp_eth_stop(s_eth);
         goto fail;
     }
-    ESP_LOGI(TAG, "RMII started, DHCP enabled");
+    ESP_LOGI(TAG, "RMII started, static IP mode (DHCP disabled)");
     return ESP_OK;
 
 fail:
@@ -185,7 +197,96 @@ fail:
     return ret;
 }
 
-/* ***************************** 断链时禁止返回上一次 DHCP 租约的地址 ***************************** */
+/*
+*********************************************************************************************************
+*    函 数 名: ethernet_set_static_ip
+*    功能说明: 下发固定 IPv4、子网掩码、网关和 DNS（内部确保 DHCP 客户端停止，不依赖路由器自动分配）
+*    形    参: ip/netmask/gateway/dns 均为 4 字节数组（a.b.c.d 顺序）；gateway/dns 可传 NULL
+*    返 回 值: ESP_OK 成功，其它 esp_err_t 失败
+*********************************************************************************************************
+*/
+esp_err_t ethernet_set_static_ip(const uint8_t ip[4], const uint8_t netmask[4],
+                                const uint8_t gateway[4], const uint8_t dns[4])
+{
+    if (s_netif == NULL || ip == NULL || netmask == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint32_t ip_addr = 0, mask_addr = 0;
+    memcpy(&ip_addr, ip, 4);
+    memcpy(&mask_addr, netmask, 4);
+    if (ip_addr == 0 || mask_addr == 0)
+    {
+        ESP_LOGW(TAG, "Invalid static IP or netmask (zero)");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_err_t ret = esp_netif_dhcpc_stop(s_netif);
+    if (ret != ESP_OK && ret != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED)
+    {
+        ESP_LOGE(TAG, "Stop DHCP before static IP failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    esp_netif_ip_info_t info = {0};
+    memcpy(&info.ip.addr, ip, 4);
+    memcpy(&info.netmask.addr, netmask, 4);
+    if (gateway != NULL)
+    {
+        memcpy(&info.gw.addr, gateway, 4);
+    }
+    ESP_RETURN_ON_ERROR(esp_netif_set_ip_info(s_netif, &info), TAG, "Set static IP failed");
+
+    /* esp_netif_set_ip_info 会清空旧 DNS，必须在此之后单独下发 DNS */
+    if (dns != NULL)
+    {
+        uint32_t dns_addr = 0;
+        memcpy(&dns_addr, dns, 4);
+        esp_netif_dns_info_t dns_info = {0};
+        dns_info.ip.type = ESP_IPADDR_TYPE_V4;
+        dns_info.ip.u_addr.ip4.addr = (dns_addr != 0) ? dns_addr : info.gw.addr;
+        if (dns_info.ip.u_addr.ip4.addr != 0)
+        {
+            (void)esp_netif_set_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &dns_info);
+        }
+    }
+
+    ESP_LOGI(TAG, "Static IP " IPSTR "  mask " IPSTR "  gateway " IPSTR,
+             IP2STR(&info.ip), IP2STR(&info.netmask), IP2STR(&info.gw));
+    return ESP_OK;
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: ethernet_set_mac_address
+*    功能说明: 设置有线网口 MAC 地址（写入 EMAC 硬件寄存器并同步 netif，与当前 MAC 相同则不重复写）
+*********************************************************************************************************
+*/
+esp_err_t ethernet_set_mac_address(const uint8_t mac[6])
+{
+    if (s_eth == NULL || s_netif == NULL || mac == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t zero[6] = {0};
+    if (memcmp(mac, zero, 6) == 0 || (mac[0] & 0x01U) != 0)
+    {
+        ESP_LOGW(TAG, "Invalid unicast MAC address");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint8_t cur[6] = {0};
+    if (esp_eth_ioctl(s_eth, ETH_CMD_G_MAC_ADDR, cur) == ESP_OK && memcmp(cur, mac, 6) == 0)
+    {
+        return ESP_OK;
+    }
+    ESP_RETURN_ON_ERROR(esp_eth_ioctl(s_eth, ETH_CMD_S_MAC_ADDR, (void *)mac), TAG, "Set EMAC MAC failed");
+    (void)esp_netif_set_mac(s_netif, (uint8_t *)mac);
+    ESP_LOGI(TAG, "MAC set to " MACSTR, MAC2STR(mac));
+    return ESP_OK;
+}
+
+/* ***************************** 查询当前有线网口地址（固定 IP，非 DHCP 租约） ***************************** */
 esp_err_t ethernet_get_ip(esp_netif_ip_info_t *info)
 {
     if (!info)
@@ -203,6 +304,16 @@ esp_err_t ethernet_get_ip(esp_netif_ip_info_t *info)
         return ret;
     }
     return info->ip.addr ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
+esp_netif_t *ethernet_get_netif(void)
+{
+    return s_netif;
+}
+
+void *ethernet_get_eth_handle(void)
+{
+    return (void *)s_eth;
 }
 
 /* ***************************** shell 命令 eth，显示网口状态 ***************************** */
@@ -233,7 +344,7 @@ void ethernet_status(void)
     }
     else
     {
-        ESP_LOGI(TAG, "Waiting for DHCP");
+        ESP_LOGI(TAG, "Static IP not ready (link down or unset)");
     }
 }
 
@@ -254,7 +365,7 @@ void ethernet_test(void)
     esp_netif_ip_info_t info;
     if (ethernet_get_ip(&info) != ESP_OK || !info.gw.addr)
     {
-        ESP_LOGW(TAG, "No Ethernet gateway, run eth to check link and DHCP");
+        ESP_LOGW(TAG, "No Ethernet gateway, run eth to check link and static IP");
         return;
     }
     int index = esp_netif_get_netif_impl_index(s_netif);

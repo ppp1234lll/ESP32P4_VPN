@@ -19,9 +19,14 @@
 *        V1.10   2026-12-21   --       新增 main.h/config.h，头文件统一由 main.h 汇总，初始化按 config.h 开关裁剪
 *        V1.11   2026-12-21   --       删除 LED/KEY/WDT/RTC/CTRL_UART/ML353/SHELL 功能开关，相应初始化常驻执行
 *        V1.12   2026-12-21   --       启动 IP101 有线网口，由 lwIP 异步获取 IPv4
+*        V1.13   2026-12-26   --       shell_init 后调用 start_task_create() 启动参考业务任务族；
+*                                      保留 wdt_test 周期喂狗兼容无业务时硬件看门狗需求
+*        V1.14   2026-12-28   --       有线网口删除 DHCP 自动获取，ethernet_init 即关闭 DHCP，固定 IP 由参数加载后下发
+*        V1.15   2026-12-28   --       ethernet_init 提前到 ml353_init 之前执行，确保默认事件循环先就绪
 *********************************************************************************************************
 */
 #include "main.h"
+#include "start.h"
 
 /*
 *********************************************************************************************************
@@ -52,7 +57,10 @@ void app_main(void)
 #if configUSE_WDT_TEST
     wdt_test();                      // 临时保留：周期喂硬件看门狗，正式喂狗任务完成后置 0
 #endif
-    (void)ml353_init();              // 4G 模组初始化
+#if configUSE_LWIP
+    ESP_ERROR_CHECK_WITHOUT_ABORT(ethernet_init()); // 启动 RMII 网口并关闭 DHCP（同时就绪默认事件循环，须早于 ml353_init）
+#endif
+    (void)ml353_init();              // 4G 模组初始化（内部亦兜底确保默认事件循环已创建）
 #if configUSE_UVC
     uvc_init();                      // USB摄像头初始化
 #endif
@@ -61,8 +69,7 @@ void app_main(void)
 #if configUSE_GPS
     gps_init();                      // 北斗GPS串口初始化
 #endif
-#if configUSE_LWIP
-    ESP_ERROR_CHECK_WITHOUT_ABORT(ethernet_init()); // 无网线或网口异常时仍可进入 shell
-#endif
     shell_init();                    // 交互式命令行（输入命令执行对应测试函数）
+    start_task_create();             // 启动业务参数/日志/平台TCP/4G/RS485/Web/OTA 任务
 }
+/******************************************  (END OF FILE) **********************************************/
