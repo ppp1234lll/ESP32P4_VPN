@@ -2,7 +2,7 @@
 *********************************************************************************************************
 *    函 数 名: 通讯组帧与数据上报
 *    功能说明: com.c
-*    形    参: V1.10
+*    形    参: V1.19
 *    返 回 值: 完成数据组包、收发与解析
 *    修改记录 :
 *        版本号   日期          作者     说明
@@ -21,11 +21,114 @@
 *                                      JSON 键名指针符号；sscanf 端口先读 int 再赋 uint32_t
 *        V1.12   2026-12-26   --       头文件引用统一：汇总头改引 main.h、功能开关引 config.h（删除重复的
 *                                      app_biz.h/appconfig.h）
+*        V1.13   2026-12-31   --       新增平台远程抓拍指令 CONFIGURE_CAMERA_SNAPSHOT(0xB0)：异步触发 UVC 拍照存 SD
+*                                      并上传平台，回复受理/忙(0x77)/设备异常(CR_CONFIG_ERROR)
+*        V1.14   2026-12-31   --       上报串补入控制板参数（configUSE_CTRL_BOARD=1）并合并控制板 ERR 故障码
+*        V1.15   2026-12-31   --       平台上行 JSON 组包由自写 mycJSON 字符串拼接全部改为官方 cJSON 库
+*        V1.16   2026-12-31   --       移除 tasks/port 兼容层：GPS 直调 gps_get_data、MAC 直调 ethernet_get_mac、
+*                                      对时直调 rtc_set_time、能量格式化/继电器镜像内联为本文件静态逻辑；
+*                                      Ascii2Hex/my_mem_set 改标准实现，DEBUG_ENABLE 改 ESP_LOGD；删除 Flash 占位写
+*                                      （cJSON_CreateObject/AddStringToObject/AddNumberToObject/PrintUnformatted），
+*                                      删除 tasks/cjson 依赖；字段顺序与输出格式（含 ## 帧标记）保持与旧实现一致
+*        V1.17   2026-12-31   --       configUSE_CTRL_BOARD=1 时按 T113 iv_report_build_seg 口径组段：从 ctrl_board
+*                                      镜像直读 V/A/APOWER/AKW/H/T/P/DS/RELAY/CHV/CHA/POWER/ELEC（紧跟 MN 后），
+*                                      字段名恒发取不到留空，不发本地占位与 MIU/WATER；ERR 用合并后码表一次生成
+*        V1.18   2026-12-31   --       删除本机传感器采集分支（configUSE_CTRL_BOARD==0 的 det_get_* 调用及
+*                                      com_format_energy/str_buff）：本机不接这些传感器，正常上报固定按
+*                                      T113 控制板镜像口径组段，ERR 固定用控制板码+本机码合并生成
+*        V1.19   2026-12-31   --       0xC4 电源控制改走 app_power_ctrl_function（0xD1）并按结果回 0x01/0x74；
+*                                      0xC1 风扇与未实现的 0xDB 回 0x74，不再假回成功或静默丢弃
 *    Copyright (C), 2026-2026, 蜂鸟 www.flybee.com
 *********************************************************************************************************
 */
 #include "main.h"
+#include "esp_log.h"
+#include "cJSON.h"
 #include "com.h"
+
+static const char *TAG = "com";
+
+/*
+*********************************************************************************************************
+*    函 数 名: com_hex_char_to_u8
+*    功能说明: 十六进制字符转数值（'0'-'9'、'a'-'f'、'A'-'F'），非法字符返回 0
+*    形    参: @c : 字符
+*    返 回 值: 0-15
+*********************************************************************************************************
+*/
+static uint8_t com_hex_char_to_u8(uint8_t c)
+{
+    if (c >= '0' && c <= '9')
+    {
+        return (uint8_t)(c - '0');
+    }
+    if (c >= 'a' && c <= 'f')
+    {
+        return (uint8_t)(c - 'a' + 10);
+    }
+    if (c >= 'A' && c <= 'F')
+    {
+        return (uint8_t)(c - 'A' + 10);
+    }
+    return 0;
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: com_set_rtc_from_utc
+*    功能说明: 平台对时：UTC 秒数转换为北京时间后写入 RTC（bsp_rtc 时区为 CST-8）
+*    形    参: @utc_sec : UTC 秒数
+*    返 回 值: 无
+*********************************************************************************************************
+*/
+static void com_set_rtc_from_utc(uint32_t utc_sec)
+{
+    if (utc_sec == 0)
+    {
+        return;
+    }
+    time_t t = (time_t)utc_sec + 8 * 3600;
+    struct tm tmv;
+    if (gmtime_r(&t, &tmv) == NULL)
+    {
+        return;
+    }
+    RTC_Time r = {
+        .year = tmv.tm_year + 1900,
+        .month = tmv.tm_mon + 1,
+        .day = tmv.tm_mday,
+        .hour = tmv.tm_hour,
+        .minute = tmv.tm_min,
+        .second = tmv.tm_sec,
+        .weekday = tmv.tm_wday,
+    };
+    rtc_set_time(&r);
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: com_get_mac_string
+*    功能说明: 以 "xx-xx-xx-xx-xx-xx" 格式输出当前以太网 MAC，获取失败输出空串
+*    形    参: @buf : 输出缓冲；@buf_size : 缓冲大小
+*    返 回 值: 无
+*********************************************************************************************************
+*/
+static void com_get_mac_string(char *buf, size_t buf_size)
+{
+    if (buf == NULL || buf_size == 0)
+    {
+        return;
+    }
+    uint8_t mac[6] = {0};
+    if (ethernet_get_mac(mac) != ESP_OK)
+    {
+        buf[0] = '\0';
+        return;
+    }
+    snprintf(buf, buf_size, "%02x-%02x-%02x-%02x-%02x-%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
 
 #define COM_HEAD_HEX (0x0F0F)         // 数据头
 #define COM_TAIL_HEX (0xFFFF)         // 数据尾
@@ -202,153 +305,36 @@ void com_report_normally_function(uint8_t *data, uint16_t *len, uint8_t cmd)
     sprintf((char*)str,"MN=%d,%d;", com_report_get_main_network_status(0),
                                     com_report_get_main_network_status(1));
     strcat((char*)data,(char*)str);
-#if (configUSE_AC220V_VOLT == 1)
-    /** 电压、电流 **/
-    memset(str,0,sizeof(str));
-    Get_Total_Energy_Handler((char*)str_buff,0);
-    sprintf((char*)str,"V=%s;",str_buff);
-    strcat((char*)data,(char*)str);
 
-    memset(str,0,sizeof(str));
-    Get_Total_Energy_Handler((char*)str_buff,1);
-    sprintf((char*)str,"A=%s;",str_buff);
-    strcat((char*)data,(char*)str);
+    /* T113 口径：电气量/温湿度/姿态/门/继电器/支路参数全部由控制板采集，紧跟 MN 直读控制板镜像 */
+    ctrl_board_append_report(data, SEND_MSG_BUF_SIZE - 32U);
 
-    /** 总功率 总用电量 **/
-    memset(str,0,sizeof(str));
-    Get_Total_Energy_Handler((char*)str_buff,2);
-    sprintf((char*)str,"APOWER=%s;",str_buff);
-    strcat((char*)data,(char*)str);
-
-    memset(str,0,sizeof(str));
-    Get_Total_Energy_Handler((char*)str_buff,3);
-    sprintf((char*)str,"AKW=%s;",str_buff);
-    strcat((char*)data,(char*)str);
-#endif  /* configUSE_AC220V_VOLT */
-
-#if (configUSE_AHT20 == 1)
-    /** 湿度、温度 **/
-    memset(str,0,sizeof(str));
-    temp = det_get_inside_humi();
-    float_to_str(temp, 2,(uint8_t*)str_buff,sizeof(str_buff));    
-    sprintf((char*)str,"H=%s;",str_buff);
-    strcat((char*)data,(char*)str);
-
-    memset(str,0,sizeof(str));
-    temp = det_get_inside_temp();
-    float_to_str(temp, 2,(uint8_t*)str_buff,sizeof(str_buff)); 
-    sprintf((char*)str,"T=%s;",str_buff);
-    strcat((char*)data,(char*)str);
-#endif
-
-#if (configUSE_TILT == 1)
-    /** 箱体姿态 **/
-    memset(str,0,sizeof(str));
-    sprintf((char*)str,"P=%d;",det_get_cabinet_posture());
-    strcat((char*)data,(char*)str);    
-#endif
-
-#if (configUSE_DOOR == 1)
-    /** 箱门状态 DS: 0=无, 1=开, 2=关 **/
-    memset(str,0,sizeof(str));
-    sprintf((char*)str,"DS=%d;",det_get_cabinet_door_status());
-    strcat((char*)data,(char*)str);    
-#endif
-
-#if (configUSE_RELAY == 1)
-	/** 继电器状态 **/
-    strcat((char*)data, "RELAY=");
-    for (uint8_t i = 0; i < RELAY_NUM; i++)
-    {
-        memset(str_buff, 0, sizeof(str_buff));
-        sprintf((char*)str_buff, "%01d", relay_get_status((RELAY_DEV)i));
-        strcat((char*)data, (char*)str_buff);
-        strcat((char*)data, (i < (RELAY_NUM - 1)) ? "," : ";");
-    }
-
-#endif  /* configUSE_RELAY */
-
-#if (configUSE_BRANCH_PARAM == 1)
-	/** 支路电压 **/
-    strcat((char*)data, "CHV=");
-    for (uint8_t i = 0; i < RELAY_NUM; i++)
-    {
-        memset(str_buff, 0, sizeof(str_buff));
-        Get_Output_Energy_Handler((char*)str_buff, i, ENERGY_VOLTAGE);
-        strcat((char*)data, (char*)str_buff);
-        strcat((char*)data, (i < (RELAY_NUM - 1)) ? "," : ";");
-    }
-	
-	/** 支路电流 **/
-    strcat((char*)data, "CHA=");
-    for (uint8_t i = 0; i < RELAY_NUM; i++)
-    {
-        memset(str_buff, 0, sizeof(str_buff));
-        Get_Output_Energy_Handler((char*)str_buff, i, ENERGY_CURRENT);
-        strcat((char*)data, (char*)str_buff);
-        strcat((char*)data, (i < (RELAY_NUM - 1)) ? "," : ";");
-    }
-	
-	/** 功率 **/
-    strcat((char*)data, "POWER=");
-    for (uint8_t i = 0; i < RELAY_NUM; i++)
-    {
-        memset(str_buff, 0, sizeof(str_buff));
-        Get_Output_Energy_Handler((char*)str_buff, i, ENERGY_POWER);
-        strcat((char*)data, (char*)str_buff);
-        strcat((char*)data, (i < (RELAY_NUM - 1)) ? "," : ";");
-    }
-
-	/** 用电量 **/
-    strcat((char*)data, "ELEC=");
-    for (uint8_t i = 0; i < RELAY_NUM; i++)
-    {
-        memset(str_buff, 0, sizeof(str_buff));
-        Get_Output_Energy_Handler((char*)str_buff, 1 + i, ENERGY_ENERGY);
-        strcat((char*)data, (char*)str_buff);
-        strcat((char*)data, (i < (RELAY_NUM - 1)) ? "," : ";");
-    }
-#endif  /* configUSE_BRANCH_PARAM */
-    
-    /** 信号强度 **/
+    /** 信号强度（本机 4G，T113 位置：紧接 ELEC 之后） **/
     memset(str,0,sizeof(str));
     sprintf((char*)str,"CSQ=%d;",gprs_get_csq_function());
-    strcat((char*)data,(char*)str);    
-
-#if (configUSE_DC_IN == 1)
-	/** 直流输入电压 **/
-	memset(str, 0, sizeof(str));
-	float_to_str(sg_datacollec_t.dcin_voltage, 2, (uint8_t*)str_buff, sizeof(str_buff));
-	sprintf((char*)str, "DCV=%s;", str_buff);
-	strcat((char*)data, (char*)str);
-#endif
-
-#if (configUSE_MIU == 1)
-	/** 漏电 **/
-	memset(str, 0, sizeof(str));
-	sprintf((char*)str, "MIU=%d;", det_get_miu_value());
-	strcat((char*)data, (char*)str);
-#endif
-
-#if (configUSE_KEY_WATER == 1)
-	/** 水浸检测 **/
-	memset(str, 0, sizeof(str));
-	sprintf((char*)str, "WATER=%01d;", det_get_water_status());
-	strcat((char*)data, (char*)str);
-#endif
+    strcat((char*)data,(char*)str);
 
     /** 北斗定位信息只包含经纬度即可 */
 #if (configUSE_EXT_GPS == 1)
-    atgm336h_data_t *gnss_data = atgm336h_get_gnss_data();
-    sprintf((char*)str,"LAT=%.06f;LNG=%.06f;",
-                        fabs(gnss_data->latitude),fabs(gnss_data->longitude));
+    GPS_Data gnss;
+    memset(&gnss, 0, sizeof(gnss));
+    gps_get_data(&gnss);
+    sprintf((char*)str,"LAT=%.06f;LNG=%.06f;", fabs(gnss.latitude), fabs(gnss.longitude));
     strcat((char*)data,(char*)str);
 #endif
 
-    // 错误码
-	uint8_t error_buf_str[512] = {0};	
-	Error_Get_Codesbuf(error_buf_str, sizeof(error_buf_str));	
-	strcat((char*)data,(char*)error_buf_str);
+    // 错误码（T113 位置：LAT/LNG 之后；控制板码与本机码并集去重后恒发 ERR=N,...;）
+    {
+        char cb_err_val[600] = {0};
+        size_t used = strlen((char*)data);
+        size_t left = (size_t)(SEND_MSG_BUF_SIZE - 32U) - used;
+
+        ctrl_board_build_err(cb_err_val, sizeof(cb_err_val));
+        if (used < (size_t)(SEND_MSG_BUF_SIZE - 32U))
+        {
+            snprintf((char*)data + used, left, "ERR=%s;", cb_err_val);
+        }
+    }
 
     strcat((char*)data,"&&");
     
@@ -373,7 +359,53 @@ void com_report_normally_function(uint8_t *data, uint16_t *len, uint8_t cmd)
         *len = strlen((char*)data);
     }
 
-    // printf("report: %s\r\n", data);
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: com_json_add_str
+*    功能说明: 向 cJSON 对象添加字符串字段（值为 NULL 时按空串处理，避免库内空指针解引用）
+*    形    参: @obj : 目标 cJSON 对象；@key : 字段名；@val : 字段值
+*    返 回 值: 无
+*********************************************************************************************************
+*/
+static void com_json_add_str(cJSON *obj, const char *key, const char *val)
+{
+    if (obj == NULL || key == NULL)
+    {
+        return;
+    }
+    (void)cJSON_AddStringToObject(obj, key, (val != NULL) ? val : "");
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: com_json_output
+*    功能说明: 平台报文 cJSON 序列化输出（configUSE_DEVICE_TYPE=1 时前后包 ## 帧标记）并释放对象树
+*    形    参: @root : 报文根对象；@pdata : 输出缓冲；@size : 输出长度
+*    返 回 值: 无
+*********************************************************************************************************
+*/
+static void com_json_output(cJSON *root, uint8_t *pdata, uint16_t *size)
+{
+    char *json = (root != NULL) ? cJSON_PrintUnformatted(root) : NULL;
+
+    if (json != NULL)
+    {
+#if (configUSE_DEVICE_TYPE == 1)
+        (void)snprintf((char *)pdata, SEND_MSG_BUF_SIZE, "##%s##", json);
+#else
+        (void)snprintf((char *)pdata, SEND_MSG_BUF_SIZE, "%s", json);
+#endif
+        *size = (uint16_t)strlen((char *)pdata);
+        cJSON_free(json);
+    }
+    else
+    {
+        *size = 0;
+    }
+
+    cJSON_Delete(root);
 }
 
 /*
@@ -398,7 +430,9 @@ void com_query_configuration_function(uint8_t *pdata, uint16_t *len)
     char  crc_buff[20]  = {0};
     uint8_t crc         = 0;
     uint8_t index       = 0;
-    
+    cJSON  *root        = NULL;
+    cJSON  *data        = NULL;
+
     /* 生成校验码 */
 #if (configUSE_DEVICE_TYPE == 1)
     sprintf(crc_buff, "%02x%04X%06XE1", COM_DATA_VERSION, DEVICE_TYPE, (unsigned int)device->id.i);
@@ -406,26 +440,33 @@ void com_query_configuration_function(uint8_t *pdata, uint16_t *len)
     sprintf(crc_buff, "%02x%dE1", COM_DATA_VERSION, (unsigned int)device->id.i);
 #endif
     crc = calc_crc8((uint8_t *)crc_buff, strlen(crc_buff));
-    
-    my_cjson_create_function(pdata,0); // 开始
-    my_cjson_join_int_function(pdata,(uint8_t *)"code",0,1);
-    my_cjson_data_create_function(pdata,0); // 开始
+
+    root = cJSON_CreateObject();
+    data = cJSON_CreateObject();
+    if (root == NULL || data == NULL)
+    {
+        cJSON_Delete(root);
+        cJSON_Delete(data);
+        *len = 0;
+        return;
+    }
+    cJSON_AddNumberToObject(root, "code", 0);
 
     /* 版本号 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%02x",COM_DATA_VERSION);
-    my_cjson_join_string_function(pdata,(uint8_t *)"ver",(uint8_t *)temp,1);
+    com_json_add_str(data, "ver", temp);
 #if (configUSE_DEVICE_TYPE == 1)
     /* 设备类型 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%04X",DEVICE_TYPE);
-    my_cjson_join_string_function(pdata,(uint8_t *)"devtype",(uint8_t *)temp,1);
+    com_json_add_str(data, "devtype", temp);
 #endif
 
     /* 添加QN */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%08u%09u",(unsigned int)sg_comqn_t.qn1,(unsigned int)sg_comqn_t.qn2);
-    my_cjson_join_string_function(pdata,(uint8_t *)"qn",(uint8_t *)temp,1);
+    com_json_add_str(data, "qn", temp);
     sg_comqn_t.qn1 = 0;
     sg_comqn_t.qn2 = 0;
     sg_comqn_t.flag = 0;
@@ -434,95 +475,96 @@ void com_query_configuration_function(uint8_t *pdata, uint16_t *len)
 #if (configUSE_DEVICE_TYPE == 1)
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%06X",(unsigned int)device->id.i);
-    my_cjson_join_string_function(pdata,(uint8_t *)"tid",(uint8_t *)temp,1);
+    com_json_add_str(data, "tid", temp);
 #else
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",(unsigned int)device->id.i);
-    my_cjson_join_string_function(pdata,(uint8_t *)"tid",(uint8_t *)temp,1);
+    com_json_add_str(data, "tid", temp);
 #endif
     /* 通信命令 */
-    my_cjson_join_string_function(pdata,(uint8_t *)"cmd",(uint8_t *)"E1",1);
+    com_json_add_str(data, "cmd", "E1");
 
     /* 设备名称 */
-    my_cjson_join_string_function(pdata,(uint8_t *)"tn",(uint8_t *)app_get_device_name(),1);
+    com_json_add_str(data, "tn", (const char *)app_get_device_name());
     /* 终端序列号 */
     memset(temp,0,sizeof(temp));
-    start_get_device_id_str((uint8_t*)temp);
-    my_cjson_join_string_function(pdata,(uint8_t*)"tsn",(uint8_t*)temp,1);
+    start_get_device_id_str((uint8_t *)temp);
+    com_json_add_str(data, "tsn", temp);
 
     /* 内外服务器IP、域名+端口 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%s:%d",remote->inside_iporname,(int)remote->inside_port);
-    my_cjson_join_string_function(pdata,(uint8_t*)"isi",(uint8_t*)temp,1);
+    com_json_add_str(data, "isi", temp);
     /* 外网服务器IP、域名+端口 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%s:%d",remote->outside_iporname,(int)remote->outside_port);
-    my_cjson_join_string_function(pdata,(uint8_t*)"osi",(uint8_t*)temp,1);
+    com_json_add_str(data, "osi", temp);
     
     /* 升级服务器IP、域名+端口 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d.%d.%d.%d:%d",ota->ip[0],ota->ip[1],ota->ip[2],ota->ip[3],(int)ota->port);
-    my_cjson_join_string_function(pdata,(uint8_t*)"usi",(uint8_t*)temp,1);
+    com_json_add_str(data, "usi", temp);
 
     /* SIM卡序列号 */
-    my_cjson_join_string_function(pdata,(uint8_t*)"iccid",(uint8_t*)gsm_get_sim_ccid_function(),1);
+    com_json_add_str(data, "iccid", (const char *)gsm_get_sim_ccid_function());
     /* 4G模组IMEI */
-    my_cjson_join_string_function(pdata,(uint8_t*)"imei",(uint8_t*)gprs_get_imei_function(),1);
+    com_json_add_str(data, "imei", (const char *)gprs_get_imei_function());
     /* SIM卡信号强度 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",gprs_get_csq_function());
-    my_cjson_join_string_function(pdata,(uint8_t*)"dbm",(uint8_t*)temp,1);
+    com_json_add_str(data, "dbm", temp);
     /* 传输模式 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",app_get_network_mode());
-    my_cjson_join_string_function(pdata,(uint8_t*)"tm",(uint8_t*)temp,1);
+    com_json_add_str(data, "tm", temp);
     /* 网卡MAC地址 */
-    my_cjson_join_string_function(pdata,(uint8_t*)"mac",lwip_get_mac_addr(),1);
+    com_get_mac_string(temp, sizeof(temp));
+    com_json_add_str(data, "mac", temp);
     /* IP */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d.%d.%d.%d",local->ip[0],local->ip[1],local->ip[2],local->ip[3]);
-    my_cjson_join_string_function(pdata,(uint8_t*)"ip",(uint8_t*)temp,1);
+    com_json_add_str(data, "ip", temp);
     /* 子网掩码 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d.%d.%d.%d",local->netmask[0],local->netmask[1],local->netmask[2],local->netmask[3]);
-    my_cjson_join_string_function(pdata,(uint8_t*)"nm",(uint8_t*)temp,1);
+    com_json_add_str(data, "nm", temp);
     /* 网关 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d.%d.%d.%d",local->gateway[0],local->gateway[1],local->gateway[2],local->gateway[3]);
-    my_cjson_join_string_function(pdata,(uint8_t*)"gw",(uint8_t*)temp,1);
+    com_json_add_str(data, "gw", temp);
     /* 主网检测IP */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d.%d.%d.%d,%d.%d.%d.%d", local->ping_ip[0],local->ping_ip[1],local->ping_ip[2],local->ping_ip[3],
                                             local->ping_sub_ip[0],local->ping_sub_ip[1],local->ping_sub_ip[2],local->ping_sub_ip[3]);
-    my_cjson_join_string_function(pdata,(uint8_t*)"mip",(uint8_t*)temp,1);
+    com_json_add_str(data, "mip", temp);
     /* 上报间隔 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d,%d,%d",(int)(comparam->report/1000),0,0);
-    my_cjson_join_string_function(pdata,(uint8_t*)"rt",(uint8_t*)temp,1);
+    com_json_add_str(data, "rt", temp);
     /* ping每轮间隔时间 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",(int)(comparam->ping/1000));
-    my_cjson_join_string_function(pdata,(uint8_t*)"pl",(uint8_t*)temp,1);
+    com_json_add_str(data, "pl", temp);
 
     /* ping每个设备的间隔时间 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",(int)(comparam->dev_ping/1000));
-    my_cjson_join_string_function(pdata,(uint8_t*)"pn",(uint8_t*)temp,1);
+    com_json_add_str(data, "pn", temp);
 
     /* 风扇启动、停止温度 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d,%d",threshol->temp_high,threshol->temp_low);
-    my_cjson_join_string_function(pdata,(uint8_t*)"ft",(uint8_t*)temp,1);
+    com_json_add_str(data, "ft", temp);
 
     /* 风扇启动湿度 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d,%d",threshol->humi_high,threshol->humi_low);
-    my_cjson_join_string_function(pdata,(uint8_t*)"fh",(uint8_t*)temp,1);
+    com_json_add_str(data, "fh", temp);
 
     /* 网络延时时间设置  20220308*/  
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",threshol->net_delay_time);
-    my_cjson_join_string_function(pdata,(uint8_t*)"pt",(uint8_t*)temp,1);
+    com_json_add_str(data, "pt", temp);
 
     /* 摄像机IP */
     for(index=0;index<6;index++)
@@ -531,58 +573,55 @@ void com_query_configuration_function(uint8_t *pdata, uint16_t *len)
         sprintf(temp,"%d.%d.%d.%d", ipc->ip[index][0],ipc->ip[index][1],\
                                     ipc->ip[index][2],ipc->ip[index][3]);
         sprintf((char*)name,"c%d",index+1);
-        my_cjson_join_string_function(pdata,name,(uint8_t*)temp,1);
+        com_json_add_str(data, (const char *)name, temp);
     }
 #if (configUSE_DEVICE_TYPE == 1)
     /* 过压*/
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",threshol->volt_max);
-    my_cjson_join_string_function(pdata,(uint8_t*)"ov",(uint8_t*)temp,1);
+    com_json_add_str(data, "ov", temp);
     /* 欠压*/
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",threshol->volt_min);
-    my_cjson_join_string_function(pdata,(uint8_t*)"uv",(uint8_t*)temp,1);
+    com_json_add_str(data, "uv", temp);
 
     /* 过流 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",threshol->current);
-    my_cjson_join_string_function(pdata,(uint8_t*)"oc",(uint8_t*)temp,1);
+    com_json_add_str(data, "oc", temp);
 
     /* 倾斜角度 */  
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",threshol->angle);
-    my_cjson_join_string_function(pdata,(uint8_t*)"angle",(uint8_t*)temp,1);
+    com_json_add_str(data, "angle", temp);
 
     /* 漏电 */  
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",threshol->miu);
-    my_cjson_join_string_function(pdata,(uint8_t*)"miu",(uint8_t*)temp,1);
+    com_json_add_str(data, "miu", temp);
 #else
     /* 过压、欠压、过流、倾斜度、漏电*/
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d,%d,%d,%d,%d",threshol->volt_max,threshol->volt_min,threshol->current,threshol->angle,threshol->miu);
-    my_cjson_join_string_function(pdata,(uint8_t*)"opovc",(uint8_t*)temp,1);
+    com_json_add_str(data, "opovc", temp);
 #endif
     /* 重启次数  20220908*/  
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",threshol->net_reload);
-    my_cjson_join_string_function(pdata,(uint8_t*)"lannum",(uint8_t*)temp,1);
+    com_json_add_str(data, "lannum", temp);
     
     /* 重启时间  20220908*/  
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",threshol->net_retime);
-    my_cjson_join_string_function(pdata,(uint8_t*)"lantime",(uint8_t*)temp,1);
+    com_json_add_str(data, "lantime", temp);
     
     /* 签名校验 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%x",crc);
-    my_cjson_join_string_function(pdata,(uint8_t*)"crc",(uint8_t*)temp,0);
-    
-    my_cjson_data_create_function(pdata,1); // 结束
-    my_cjson_create_function(pdata,1); // 结束
-    
-    *len = strlen((char*)pdata);
-    
+    com_json_add_str(data, "crc", temp);
+
+    cJSON_AddItemToObject(root, "data", data);
+    com_json_output(root, pdata, len);
 }
     
 /*
@@ -725,6 +764,8 @@ void com_version_information(uint8_t *pdata, uint16_t *size)
     char  temp[128]     = {0};
     char  crc_buff[50]  = {0};
     uint8_t crc         = 0;
+    cJSON  *root        = NULL;
+    cJSON  *data        = NULL;
 
     /* 获取crc校验结果 */
 #if (configUSE_DEVICE_TYPE == 1)
@@ -734,61 +775,66 @@ void com_version_information(uint8_t *pdata, uint16_t *size)
 #endif
     crc = calc_crc8((uint8_t *)crc_buff, strlen(crc_buff));
     
-    my_cjson_create_function(pdata,0); // 开始
-    my_cjson_join_int_function(pdata,(uint8_t *)"code",0,1);
+    root = cJSON_CreateObject();
+    data = cJSON_CreateObject();
+    if (root == NULL || data == NULL)
+    {
+        cJSON_Delete(root);
+        cJSON_Delete(data);
+        *size = 0;
+        return;
+    }
+    cJSON_AddNumberToObject(root, "code", 0);
     
     /* 添加QN */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%08u%09u",(unsigned int)sg_comqn_t.qn1,(unsigned int)sg_comqn_t.qn2);
-    my_cjson_join_string_function(pdata,(uint8_t *)"qn",(uint8_t *)temp,1);
+    com_json_add_str(root, "qn", temp);
     sg_comqn_t.qn1 = 0;
     sg_comqn_t.qn2 = 0;
     sg_comqn_t.flag = 0;
     
-    my_cjson_data_create_function(pdata,0); // 开始
     /* 版本号 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%02x",COM_DATA_VERSION);
-    my_cjson_join_string_function(pdata,(uint8_t *)"ver",(uint8_t *)temp,1);
+    com_json_add_str(data, "ver", temp);
 
 #if (configUSE_DEVICE_TYPE == 1)
     /* 设备类型 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%04X",DEVICE_TYPE);
-    my_cjson_join_string_function(pdata,(uint8_t *)"devtype",(uint8_t *)temp,1);
+    com_json_add_str(data, "devtype", temp);
 #endif
 
     /* ID */
 #if (configUSE_DEVICE_TYPE == 1)
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%06X",(unsigned int)device->id.i);
-    my_cjson_join_string_function(pdata,(uint8_t *)"tid",(uint8_t *)temp,1);
+    com_json_add_str(data, "tid", temp);
 #else
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",(unsigned int)device->id.i);
-    my_cjson_join_string_function(pdata,(uint8_t *)"tid",(uint8_t *)temp,1);
+    com_json_add_str(data, "tid", temp);
 #endif
 
     /* 通信命令 */
-    my_cjson_join_string_function(pdata,(uint8_t *)"cmd",(uint8_t *)"E3",1);
+    com_json_add_str(data, "cmd", "E3");
 
-    my_cjson_join_string_function(pdata,(uint8_t *)"mod",(uint8_t *)HARD_NO_STR,1);
-    my_cjson_join_string_function(pdata,(uint8_t *)"sysver",(uint8_t *)SOFT_NO_STR,1);    
+    com_json_add_str(data, "mod", (const char *)HARD_NO_STR);
+    com_json_add_str(data, "sysver", (const char *)SOFT_NO_STR);    
 
     /* 终端序列号 */
     memset(temp,0,sizeof(temp));
     start_get_device_id_str((uint8_t*)temp);
-    my_cjson_join_string_function(pdata,(uint8_t *)"tsn",(uint8_t *)temp,1);
+    com_json_add_str(data, "tsn", temp);
 
     /* 签名校验 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%x",crc);
-    my_cjson_join_string_function(pdata,(uint8_t*)"crc",(uint8_t*)temp,0);
-    
-    my_cjson_data_create_function(pdata,1); // 结束
-    my_cjson_create_function(pdata,1); // 结束
-    
-    *size = strlen((char*)pdata);
+    com_json_add_str(data, "crc", temp);
+
+    cJSON_AddItemToObject(root, "data", data);
+    com_json_output(root, pdata, size);
 }
 
 /*
@@ -808,6 +854,8 @@ int com_ipc_device_information(uint8_t *pdata, uint16_t *size)
     char  temp[128]     = {0};
     char  crc_buff[20]    = {0};
     uint8_t crc            = 0;
+    cJSON  *root           = NULL;
+    cJSON  *data           = NULL;
 
     /* 生成校验码 */
 #if (configUSE_DEVICE_TYPE == 1)
@@ -817,46 +865,53 @@ int com_ipc_device_information(uint8_t *pdata, uint16_t *size)
 #endif
     crc = calc_crc8((uint8_t *)crc_buff, strlen(crc_buff));
     
-    my_cjson_create_function(pdata,0); // 开始
-    my_cjson_join_int_function(pdata,(uint8_t *)"code",0,1);
+    root = cJSON_CreateObject();
+    data = cJSON_CreateObject();
+    if (root == NULL || data == NULL)
+    {
+        cJSON_Delete(root);
+        cJSON_Delete(data);
+        *size = 0;
+        return -1;
+    }
+    cJSON_AddNumberToObject(root, "code", 0);
     
     /* 添加QN */ 
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%08u%09u",(unsigned int)sg_comqn_t.qn1,(unsigned int)sg_comqn_t.qn2);
-    my_cjson_join_string_function(pdata,(uint8_t *)"qn",(uint8_t *)temp,1);
+    com_json_add_str(root, "qn", temp);
     sg_comqn_t.qn1 = 0;
     sg_comqn_t.qn2 = 0;
     sg_comqn_t.flag = 0;
     
-    my_cjson_data_create_function(pdata,0); // 开始
     /* 版本号 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%02x",COM_DATA_VERSION);
-    my_cjson_join_string_function(pdata,(uint8_t *)"ver",(uint8_t *)temp,1);
+    com_json_add_str(data, "ver", temp);
 #if (configUSE_DEVICE_TYPE == 1)
     /* 设备类型 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%04X",DEVICE_TYPE);
-    my_cjson_join_string_function(pdata,(uint8_t *)"devtype",(uint8_t *)temp,1);
+    com_json_add_str(data, "devtype", temp);
 #endif
     
     /* ID */
 #if (configUSE_DEVICE_TYPE == 1)
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%06X",(unsigned int)device->id.i);
-    my_cjson_join_string_function(pdata,(uint8_t *)"tid",(uint8_t *)temp,1);
+    com_json_add_str(data, "tid", temp);
 #else
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",(unsigned int)device->id.i);
-    my_cjson_join_string_function(pdata,(uint8_t *)"tid",(uint8_t *)temp,1);
+    com_json_add_str(data, "tid", temp);
 #endif
     /* 通信命令 */
-    my_cjson_join_string_function(pdata,(uint8_t *)"cmd",(uint8_t *)"E4",1);
+    com_json_add_str(data, "cmd", "E4");
 
     // 摄像机数量
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",ipc_data->ipc_num);
-    my_cjson_join_string_function(pdata,(uint8_t *)"num",(uint8_t *)temp,1);
+    com_json_add_str(data, "num", temp);
 
     for(uint8_t i = 0;i<ipc_data->ipc_num && i < 10U;i++)
     {
@@ -865,7 +920,7 @@ int com_ipc_device_information(uint8_t *pdata, uint16_t *size)
         sprintf(temp,"%d.%d.%d.%d", ipc_data->ipc_param[i].ip[0],ipc_data->ipc_param[i].ip[1],\
                                     ipc_data->ipc_param[i].ip[2],ipc_data->ipc_param[i].ip[3]);
         sprintf((char*)name,"ip%d",i);    
-        my_cjson_join_string_function(pdata,name,(uint8_t*)temp,1);
+        com_json_add_str(data, (const char *)name, temp);
 
         memset(temp,0,sizeof(temp));
         memset(name,0,sizeof(name));
@@ -874,37 +929,33 @@ int com_ipc_device_information(uint8_t *pdata, uint16_t *size)
                         ipc_data->ipc_param[i].mac[2],ipc_data->ipc_param[i].mac[3],\
                         ipc_data->ipc_param[i].mac[4],ipc_data->ipc_param[i].mac[5]);
         sprintf((char*)name,"mac%d",i);
-        my_cjson_join_string_function(pdata,name,(uint8_t*)temp,1);
+        com_json_add_str(data, (const char *)name, temp);
 
         memset(name,0,sizeof(name));
         sprintf((char*)name,"bd%d",i);
-        my_cjson_join_int_function(pdata,name,ipc_data->ipc_param[i].brand,1);
+        cJSON_AddNumberToObject(data, (const char *)name, ipc_data->ipc_param[i].brand);
         
         memset(temp,0,sizeof(temp));
         memset(name,0,sizeof(name));
         sprintf(temp,"%s",ipc_data->ipc_param[i].model);
         sprintf((char*)name,"mod%d",i);
-        my_cjson_join_string_function(pdata,name,(uint8_t*)temp,1);
+        com_json_add_str(data, (const char *)name, temp);
         
         memset(temp,0,sizeof(temp));
         memset(name,0,sizeof(name));
         sprintf(temp,"%s",ipc_data->ipc_param[i].osd);
         sprintf((char*)name,"osd%d",i);
-        my_cjson_join_string_function(pdata,name,(uint8_t*)temp,1);
+        com_json_add_str(data, (const char *)name, temp);
         
     }
 
     /* 签名校验 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%x",crc);
-    my_cjson_join_string_function(pdata,(uint8_t*)"crc",(uint8_t*)temp,0);
-    
-    my_cjson_data_create_function(pdata,1); // 结束
-    my_cjson_create_function(pdata,1); // 结束
-    
-    // printf("data:%s\n",pdata);
+    com_json_add_str(data, "crc", temp);
 
-    *size = strlen((char*)pdata);
+    cJSON_AddItemToObject(root, "data", data);
+    com_json_output(root, pdata, size);
     return 0;
 } 
 
@@ -926,6 +977,8 @@ int com_device_snmp_information(uint8_t *pdata, uint16_t *size)
     char  temp[128]     = {0};
     char  crc_buff[20]    = {0};
     uint8_t crc            = 0;
+    cJSON  *root           = NULL;
+    cJSON  *data           = NULL;
 
     /* 生成校验码 */
 #if (configUSE_DEVICE_TYPE == 1)
@@ -935,44 +988,51 @@ int com_device_snmp_information(uint8_t *pdata, uint16_t *size)
 #endif
     crc = calc_crc8((uint8_t *)crc_buff, strlen(crc_buff));
     
-    my_cjson_create_function(pdata,0); // 开始
-    my_cjson_join_int_function(pdata,(uint8_t *)"code",0,1);
+    root = cJSON_CreateObject();
+    data = cJSON_CreateObject();
+    if (root == NULL || data == NULL)
+    {
+        cJSON_Delete(root);
+        cJSON_Delete(data);
+        *size = 0;
+        return -1;
+    }
+    cJSON_AddNumberToObject(root, "code", 0);
     
     /* 添加QN */ 
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%08u%09u",(unsigned int)sg_comqn_t.qn1,(unsigned int)sg_comqn_t.qn2);
-    my_cjson_join_string_function(pdata,(uint8_t *)"qn",(uint8_t *)temp,1);
+    com_json_add_str(root, "qn", temp);
     sg_comqn_t.qn1 = 0;
     sg_comqn_t.qn2 = 0;
     sg_comqn_t.flag = 0;
     
-    my_cjson_data_create_function(pdata,0); // 开始
     /* 版本号 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%02x",COM_DATA_VERSION);
-    my_cjson_join_string_function(pdata,(uint8_t *)"ver",(uint8_t *)temp,1);
+    com_json_add_str(data, "ver", temp);
 #if (configUSE_DEVICE_TYPE == 1)
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%04X",DEVICE_TYPE);
-    my_cjson_join_string_function(pdata,(uint8_t *)"devtype",(uint8_t *)temp,1);
+    com_json_add_str(data, "devtype", temp);
 #endif    
     /* ID */
 #if (configUSE_DEVICE_TYPE == 1)
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%06X",(unsigned int)device->id.i);
-    my_cjson_join_string_function(pdata,(uint8_t *)"tid",(uint8_t *)temp,1);
+    com_json_add_str(data, "tid", temp);
 #else
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",(unsigned int)device->id.i);
-    my_cjson_join_string_function(pdata,(uint8_t *)"tid",(uint8_t *)temp,1);
+    com_json_add_str(data, "tid", temp);
 #endif
     /* 通信命令 */
-    my_cjson_join_string_function(pdata,(uint8_t *)"cmd",(uint8_t *)"E7",1);
+    com_json_add_str(data, "cmd", "E7");
 
     // SNMP设备类型
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",snmp_dev_type+1);
-    my_cjson_join_string_function(pdata,(uint8_t *)"num",(uint8_t *)temp,1);
+    com_json_add_str(data, "num", temp);
 
     switch(snmp_dev_type)
     {
@@ -985,59 +1045,59 @@ int com_device_snmp_information(uint8_t *pdata, uint16_t *size)
             // SNMP设备品牌
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->ipc_param[snmp_ipc_brand][IPC_BRAND]);
-            my_cjson_join_string_function(pdata,(uint8_t*)"brand",(uint8_t*)temp,1);
+            com_json_add_str(data, "brand", temp);
             // 型号
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->ipc_param[snmp_ipc_brand][IPC_MODEL]);
-            my_cjson_join_string_function(pdata,(uint8_t*)"model",(uint8_t*)temp,1);
+            com_json_add_str(data, "model", temp);
             // 序列号
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->ipc_param[snmp_ipc_brand][IPC_SERIAL]);
-            my_cjson_join_string_function(pdata,(uint8_t*)"sid",(uint8_t*)temp,1);
+            com_json_add_str(data, "sid", temp);
             // CPU使用率
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->ipc_param[snmp_ipc_brand][IPC_CPU]);
-            my_cjson_join_string_function(pdata,(uint8_t*)"cpu",(uint8_t*)temp,1);
+            com_json_add_str(data, "cpu", temp);
             // 内存使用率
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->ipc_param[snmp_ipc_brand][IPC_MEM]);
-            my_cjson_join_string_function(pdata,(uint8_t*)"mem",(uint8_t*)temp,1);
+            com_json_add_str(data, "mem", temp);
             // 实时码流
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->ipc_param[snmp_ipc_brand][IPC_RATE]);
-            my_cjson_join_string_function(pdata,(uint8_t*)"rate",(uint8_t*)temp,1);
+            com_json_add_str(data, "rate", temp);
             // mac
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->ipc_param[snmp_ipc_brand][IPC_MAC]);
-            my_cjson_join_string_function(pdata,(uint8_t*)"mac",(uint8_t*)temp,1);
+            com_json_add_str(data, "mac", temp);
             break;
         case 6:
             // SNMP设备品牌
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->onv_param[snmp_ipc_brand][ONV_BRAND]);
-            my_cjson_join_string_function(pdata,(uint8_t*)"brand",(uint8_t*)temp,1);
+            com_json_add_str(data, "brand", temp);
             // 型号
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->onv_param[snmp_ipc_brand][ONV_MODEL]);
-            my_cjson_join_string_function(pdata,(uint8_t*)"model",(uint8_t*)temp,1);
+            com_json_add_str(data, "model", temp);
             // 光功率
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->onv_param[snmp_ipc_brand][ONV_POWER]);
-            my_cjson_join_string_function(pdata,(uint8_t*)"lpower",(uint8_t*)temp,1);
+            com_json_add_str(data, "lpower", temp);
             // 端口状态
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->onv_param[snmp_ipc_brand][ONV_PORT]);
-            my_cjson_join_string_function(pdata,(uint8_t*)"port",(uint8_t*)temp,1);
+            com_json_add_str(data, "port", temp);
         break;
         case 7:
             // SNMP设备品牌
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->switch_param[0].brand);
-            my_cjson_join_string_function(pdata,(uint8_t*)"brand",(uint8_t*)temp,1);
+            com_json_add_str(data, "brand", temp);
             // 型号
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%s", snmp_param->switch_param[0].device_model);
-            my_cjson_join_string_function(pdata,(uint8_t*)"model",(uint8_t*)temp,1);
+            com_json_add_str(data, "model", temp);
             // 端口状态
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", \
@@ -1051,7 +1111,7 @@ int com_device_snmp_information(uint8_t *pdata, uint16_t *size)
                 snmp_param->switch_param[0].port_status[7], \
                 snmp_param->switch_param[0].port_status[8], \
                 snmp_param->switch_param[0].port_status[9]);
-            my_cjson_join_string_function(pdata,(uint8_t*)"port",(uint8_t*)temp,1);
+            com_json_add_str(data, "port", temp);
             // POE端口状态
             memset(temp,0,sizeof(temp));
             sprintf(temp,"%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", \
@@ -1065,17 +1125,16 @@ int com_device_snmp_information(uint8_t *pdata, uint16_t *size)
                 snmp_param->switch_param[0].port_poe[7], \
                 snmp_param->switch_param[0].port_poe[8], \
                 snmp_param->switch_param[0].port_poe[9]);
-                my_cjson_join_string_function(pdata,(uint8_t*)"poe",(uint8_t*)temp,1);
+            com_json_add_str(data, "poe", temp);
         break;
     }
     /* 签名校验 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%x",crc);
-    my_cjson_join_string_function(pdata,(uint8_t*)"crc",(uint8_t*)temp,0);
-    
-    my_cjson_data_create_function(pdata,1); // 结束
-    my_cjson_create_function(pdata,1); // 结束
-    *size = strlen((char*)pdata);
+    com_json_add_str(data, "crc", temp);
+
+    cJSON_AddItemToObject(root, "data", data);
+    com_json_output(root, pdata, size);
     return 0;
 } 
 
@@ -1098,6 +1157,8 @@ int com_device_ping_information(uint8_t *pdata, uint16_t *size)
     uint8_t index       = 0;
     uint8_t name[16]     = {0};
     uint16_t ping_time  = 0;
+    cJSON  *root        = NULL;
+    cJSON  *data        = NULL;
 
     /* 生成校验码 */
 #if (configUSE_DEVICE_TYPE == 1)
@@ -1107,40 +1168,47 @@ int com_device_ping_information(uint8_t *pdata, uint16_t *size)
 #endif
     crc = calc_crc8((uint8_t *)crc_buff, strlen(crc_buff));
     
-    my_cjson_create_function(pdata,0); // 开始
-    my_cjson_join_int_function(pdata,(uint8_t *)"code",0,1);
+    root = cJSON_CreateObject();
+    data = cJSON_CreateObject();
+    if (root == NULL || data == NULL)
+    {
+        cJSON_Delete(root);
+        cJSON_Delete(data);
+        *size = 0;
+        return -1;
+    }
+    cJSON_AddNumberToObject(root, "code", 0);
     
     /* 添加QN */ 
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%08u%09u",(unsigned int)sg_comqn_t.qn1,(unsigned int)sg_comqn_t.qn2);
-    my_cjson_join_string_function(pdata,(uint8_t *)"qn",(uint8_t *)temp,1);
+    com_json_add_str(root, "qn", temp);
     sg_comqn_t.qn1 = 0;
     sg_comqn_t.qn2 = 0;
     sg_comqn_t.flag = 0;
 
-    my_cjson_data_create_function(pdata,0); // 开始
     /* 版本号 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%02x",COM_DATA_VERSION);
-    my_cjson_join_string_function(pdata,(uint8_t *)"ver",(uint8_t *)temp,1);
+    com_json_add_str(data, "ver", temp);
 #if (configUSE_DEVICE_TYPE == 1)
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%04X",DEVICE_TYPE);
-    my_cjson_join_string_function(pdata,(uint8_t *)"devtype",(uint8_t *)temp,1);
+    com_json_add_str(data, "devtype", temp);
 #endif    
 
     /* ID */
 #if (configUSE_DEVICE_TYPE == 1)
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%06X",(unsigned int)device->id.i);
-    my_cjson_join_string_function(pdata,(uint8_t *)"tid",(uint8_t *)temp,1);
+    com_json_add_str(data, "tid", temp);
 #else
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%d",(unsigned int)device->id.i);
-    my_cjson_join_string_function(pdata,(uint8_t *)"tid",(uint8_t *)temp,1);
+    com_json_add_str(data, "tid", temp);
 #endif
     /* 通信命令 */
-    my_cjson_join_string_function(pdata,(uint8_t *)"cmd",(uint8_t *)"E8",1);
+    com_json_add_str(data, "cmd", "E8");
 
     /* ping信息: st1/dt1 ~ st4/dt4 */
     if (ping_info != NULL)
@@ -1149,26 +1217,22 @@ int com_device_ping_information(uint8_t *pdata, uint16_t *size)
         {
             memset(name, 0, sizeof(name));
             sprintf((char *)name, "st%d", index + 1);
-            my_cjson_join_int_function(pdata, name, ping_info->status[index], 1);
+            cJSON_AddNumberToObject(data, (const char *)name, (int)ping_info->status[index]);
 
             ping_time = (ping_info->status[index] != 0U) ? ping_info->times[index] : 0U;
             memset(name, 0, sizeof(name));
             sprintf((char *)name, "dt%d", index + 1);
-            my_cjson_join_int_function(pdata, name, ping_time, 1);
+            cJSON_AddNumberToObject(data, (const char *)name, (int)ping_time);
         }
     }
 
     /* 签名校验 */
     memset(temp,0,sizeof(temp));
     sprintf(temp,"%x",crc);
-    my_cjson_join_string_function(pdata,(uint8_t*)"crc",(uint8_t*)temp,0);
-    
-    my_cjson_data_create_function(pdata,1); // 结束
-    my_cjson_create_function(pdata,1); // 结束
-    
-    // printf("data:%s\n",pdata);
+    com_json_add_str(data, "crc", temp);
 
-    *size = strlen((char*)pdata);
+    cJSON_AddItemToObject(root, "data", data);
+    com_json_output(root, pdata, size);
     return 0;
 } 
 	
@@ -1347,13 +1411,13 @@ void com_deal_configure_server_mode(com_rec_data_t *buff)
 */
 void com_deal_update_system_function(com_rec_data_t *buff)
 {
-    DEBUG_ENABLE(DBG_UPDATE_LOG,"[OTA] cmd received, upload=%d update=%d\r\n",
+    ESP_LOGD(TAG,"[OTA] cmd received, upload=%d update=%d\r\n",
                  upload_get_mode_function(), update_get_mode_function());
 
     /* 更新与上传互斥，任一进行中则拒绝 */
     if((update_get_mode_function() != UPDATE_MODE_NULL) || (upload_get_mode_function() != UPLOAD_MODE_NULL))
     {
-        DEBUG_ENABLE(DBG_UPDATE_LOG,"[OTA] busy, reject 0x77\r\n");
+        ESP_LOGD(TAG,"[OTA] busy, reject 0x77\r\n");
         app_set_reply_parameters_function(buff->cmd,0x77);  // 错误，正在更新或上传
         vTaskDelay(1000);  
     }
@@ -1366,28 +1430,28 @@ void com_deal_update_system_function(com_rec_data_t *buff)
         /* ECM 模式下 4G 是 USB 网卡, OTA 必须走 lwIP, 不再走 AT/GPRS 指令通道 */
         if(gsm_get_network_connect_status_function() != 0)
         {
-            DEBUG_ENABLE(DBG_UPDATE_LOG,"[OTA] set mode LWIP(ECM)\r\n");
+            ESP_LOGD(TAG,"[OTA] set mode LWIP(ECM)\r\n");
             update_set_update_mode(UPDATE_MODE_LWIP);
         }
         else
-            DEBUG_ENABLE(DBG_COM_RUNTIME_LOG,"gsm is not connect!!!\n");
+            ESP_LOGD(TAG,"gsm is not connect!!!\n");
 #else
         if(gsm_get_network_connect_status_function() != 0)
         {
-            DEBUG_ENABLE(DBG_UPDATE_LOG,"[OTA] set mode GPRS\r\n");
+            ESP_LOGD(TAG,"[OTA] set mode GPRS\r\n");
             update_set_update_mode(UPDATE_MODE_GPRS);
         }
         else
-            DEBUG_ENABLE(DBG_COM_RUNTIME_LOG,"gsm is not connect!!!\n");
+            ESP_LOGD(TAG,"gsm is not connect!!!\n");
 #endif
 
         if(eth_get_tcp_status() == 2)
         {
-            DEBUG_ENABLE(DBG_UPDATE_LOG,"[OTA] set mode LWIP(ETH)\r\n");
+            ESP_LOGD(TAG,"[OTA] set mode LWIP(ETH)\r\n");
             update_set_update_mode(UPDATE_MODE_LWIP);
         }
         else
-            DEBUG_ENABLE(DBG_COM_RUNTIME_LOG,"eth is not connect!!!\n");
+            ESP_LOGD(TAG,"eth is not connect!!!\n");
     }
 }
 
@@ -1407,7 +1471,7 @@ void com_set_now_time_function(com_rec_data_t *buff)
     time = (time<<8)|buff->buff[2];
     time = (time<<8)|buff->buff[3];
     
-    TimeBySecond(time);
+    com_set_rtc_from_utc(time);
 }
 
 /*
@@ -1496,9 +1560,7 @@ void com_deal_configure_mac(com_rec_data_t *buff)
     app_set_reply_parameters_function(buff->cmd,0x01);
     vTaskDelay(100);              // 延时10ms
     
-    /* 保存 */
-    bsp_WriteCpuFlash_Save(DEVICE_FLASH_STORE,DEVICE_MAC_ADDR,(uint8_t *)&local->mac,6);
-//    STMFLASH_Write(DEVICE_MAC_ADDR,(uint32_t *)&local->mac,2);
+    /* 保存（参数持久化由 save.c 写 NVS 完成） */
     app_set_save_infor_function(SAVE_FLAG_LOCAL_NETWORK);
     eth_set_network_hw_reset();
 }
@@ -1664,9 +1726,7 @@ void com_deal_configure_device_id(com_rec_data_t *buff)
     app_set_reply_parameters_function(buff->cmd,0x01);
     vTaskDelay(100);              // 延时10ms
     
-    /* 保存 */
-    bsp_WriteCpuFlash_Save(DEVICE_FLASH_STORE,DEVICE_ID_ADDR,(uint8_t*)param->id.c,4);
-//    STMFLASH_Write(DEVICE_ID_ADDR,(uint32_t*)param->id.c,1);
+    /* 保存（参数持久化由 save.c 写 NVS 完成） */
     app_set_save_infor_function(SAVE_FLAG_DEVICE_PARAM);
     
     vTaskDelay(100);
@@ -1764,7 +1824,7 @@ void com_deal_camera_login(com_rec_data_t *buff)
         app_set_reply_parameters_function(buff->cmd, 0x74);
         return;
     }
-    num = Ascii2Hex(buff->buff[0]);
+    num = com_hex_char_to_u8(buff->buff[0]);
     if (num < 1 || num > 6) {
         app_set_reply_parameters_function(buff->cmd, 0x74);
         return;
@@ -2148,13 +2208,13 @@ void com_deal_configure_snmp_oid(com_rec_data_t *buff, uint8_t len)
 */
 void com_deal_upload_file_function(com_rec_data_t *buff)
 {
-    DEBUG_ENABLE(DBG_COM_RUNTIME_LOG,"[UPLOAD] cmd received, mode=%d update=%d\n",
+    ESP_LOGD(TAG,"[UPLOAD] cmd received, mode=%d update=%d\n",
                  upload_get_mode_function(), update_get_mode_function());
     /* 更新与上传互斥，任一进行中则拒绝 */
     if((upload_get_mode_function() != UPLOAD_MODE_NULL) || (update_get_mode_function() != UPDATE_MODE_NULL))
     {
         app_set_reply_parameters_function(buff->cmd,0x77);  // 错误，正在上传或更新
-        DEBUG_ENABLE(DBG_COM_RUNTIME_LOG,"[UPLOAD] busy, reject (0x77)\n");
+        ESP_LOGD(TAG,"[UPLOAD] busy, reject (0x77)\n");
     }
     else
     {
@@ -2165,21 +2225,56 @@ void com_deal_upload_file_function(com_rec_data_t *buff)
             upload_set_upload_mode(UPLOAD_MODE_LWIP);
         }
         else
-            DEBUG_ENABLE(DBG_COM_RUNTIME_LOG,"gsm is not connect!!!\n");
+            ESP_LOGD(TAG,"gsm is not connect!!!\n");
 #else
         if(gsm_get_network_connect_status_function() != 0)
             upload_set_upload_mode(UPLOAD_MODE_GPRS);
         else
-            DEBUG_ENABLE(DBG_COM_RUNTIME_LOG,"gsm is not connect!!!\n");
+            ESP_LOGD(TAG,"gsm is not connect!!!\n");
 #endif
 
         if(eth_get_tcp_status() == LWIP_TCP_CONNECT)
             upload_set_upload_mode(UPLOAD_MODE_LWIP);
         else
-            DEBUG_ENABLE(DBG_COM_RUNTIME_LOG,"eth is not connect!!!\n");
+            ESP_LOGD(TAG,"eth is not connect!!!\n");
 
-        DEBUG_ENABLE(DBG_COM_RUNTIME_LOG,"[UPLOAD] mode set to %d (0=NULL,1=LWIP,2=GPRS)\n", upload_get_mode_function());
+        ESP_LOGD(TAG,"[UPLOAD] mode set to %d (0=NULL,1=LWIP,2=GPRS)\n", upload_get_mode_function());
     }
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: com_deal_camera_snapshot_function
+*    功能说明: 平台远程抓拍指令(0xB0)处理：触发 USB 摄像头拍照、图片存 SD 卡并上传平台；
+*              抓拍与上传在 camera_photo 后台任务异步执行，本函数立即回复平台受理结果。
+*    形    参: buff : 接收指令数据
+*    返 回 值: 无
+*********************************************************************************************************
+*/
+void com_deal_camera_snapshot_function(com_rec_data_t *buff)
+{
+#if (configUSE_UVC == 1)
+    int ret = camera_photo_trigger(CAMERA_PHOTO_SRC_PLATFORM);
+    if (ret == 0)
+    {
+        app_set_send_result_function(SR_OK);
+        app_set_reply_parameters_function(buff->cmd, 0x01);     /* 已受理，后台执行抓拍上传 */
+        ESP_LOGI("com", "camera snapshot cmd (0xB0) accepted");
+    }
+    else if (ret == -1)
+    {
+        app_set_send_result_function(SR_ERROR);
+        app_set_reply_parameters_function(buff->cmd, 0x77);     /* 忙：正在抓拍或上传 */
+    }
+    else
+    {
+        app_set_send_result_function(SR_ERROR);
+        app_set_reply_parameters_function(buff->cmd, CR_CONFIG_ERROR); /* 摄像头未就绪 */
+    }
+#else
+    app_set_send_result_function(SR_ERROR);
+    app_set_reply_parameters_function(buff->cmd, CR_CONFIG_ERROR);
+#endif
 }
 
 /*
@@ -2282,7 +2377,7 @@ void com_deal_ack_parameter(com_rec_data_t *buff)
     uint8_t error = buff->buff[0];
 
 #if (COMM_LOG_ACK == 1)
-    printf("cmd=0x%02X\r\n", (unsigned)buff->cmd);
+    ESP_LOGI(TAG, "cmd=0x%02X", (unsigned)buff->cmd);
 #endif
 
     if(error == 0x01)
@@ -2317,7 +2412,7 @@ void com_query_processing_function(uint8_t cmd, uint8_t* data)
 */
 void com_recevie_function_init(void)
 {
-    my_mem_set(sg_parser, 0, sizeof(sg_parser));
+    memset(sg_parser, 0, sizeof(sg_parser));
     sg_rx_q = xQueueCreate(COM_RX_Q_DEPTH, sizeof(com_frame_t));
     configASSERT(sg_rx_q != NULL);
 }
@@ -2456,7 +2551,7 @@ static int8_t com_deal_frame(com_frame_t *frame)
         recdata_t.buff = &rec_buff[16];
 #endif
 #if (COMM_LOG_RX == 1)
-        printf("cmd=0x%02X\r\n", (unsigned)recdata_t.cmd);
+        ESP_LOGI(TAG, "cmd=0x%02X", (unsigned)recdata_t.cmd);
 #endif
         /* 根据命令解析数据 */
         switch(recdata_t.cmd)
@@ -2537,6 +2632,9 @@ static int8_t com_deal_frame(com_frame_t *frame)
             case CONFIGURE_UPLOAD_FILE:        // 文件上传
                 com_deal_upload_file_function(&recdata_t);
                 break;
+            case CONFIGURE_CAMERA_SNAPSHOT:    // USB摄像头抓拍并上传平台(0xB0)
+                com_deal_camera_snapshot_function(&recdata_t);
+                break;
 			case CONFIGURE_RS485_DATA_FORMAT: 		// 配置485数据格式
 				com_deal_configure_rs485_format(&recdata_t);
 				break;
@@ -2570,16 +2668,26 @@ static int8_t com_deal_frame(com_frame_t *frame)
             case CR_POWER_RESETART:
             case CR_GPRS_NETWORK_RESET:
             case CR_LWIP_NETWORK_RESET:
-            case CR_IPC_REBOOT:            // IPC重启  20220329
             case CR_GPRS_NETWORK_V_RESET:
                 app_set_sys_opeare_function(recdata_t.cmd,(recdata_t.size >= 1) ? recdata_t.buff[0] : 0);
                 break;
-            
-            /* 开关控制 */
-            case CONTROL_FAN:
-            case CONTROL_OUT_PWR:
-                app_set_peripheral_switch(recdata_t.cmd,(recdata_t.size >= 1) ? recdata_t.buff[0] : 0,(recdata_t.size >= 2) ? recdata_t.buff[1] : 0);
+
+            case CR_IPC_REBOOT:            // 0xDB：参考与 T113 均未实现该协议项，明确回执行失败，不静默吞帧
+            case CONTROL_FAN:              // 0xC1 风扇启停：本机无风扇接口，明确回失败不假回成功
+                app_set_reply_parameters_function(recdata_t.cmd, 0x74);
                 break;
+
+            /* 0xC4 控制电源接口：[通道 1~3, 动作 1=开/2=断/3=重启] → 控制板 0xD1 */
+            case CONTROL_OUT_PWR:
+            {
+                int rc = -1;
+                if (recdata_t.size >= 2U)
+                {
+                    rc = app_power_ctrl_function(recdata_t.buff[0], recdata_t.buff[1]);
+                }
+                app_set_reply_parameters_function(recdata_t.cmd, (rc == 0) ? 0x01 : 0x74);
+            }
+            break;
             
             default:
                 com_deal_ack_parameter(&recdata_t);
@@ -2591,7 +2699,7 @@ static int8_t com_deal_frame(com_frame_t *frame)
     
     return ret;
 __ERROR:
-    DEBUG_ENABLE(DBG_COM_RUNTIME_LOG,"com_deal_cmd error\n");
+    ESP_LOGD(TAG,"com_deal_cmd error\n");
     return ret;
 }
 
@@ -2645,12 +2753,12 @@ void com_rx_feed(com_channel_e ch, uint8_t *data, uint16_t len)
     p = &sg_parser[ch];
 
     /* 帧间超时:距上次收到字节过久则丢弃半截帧(替代原1ms递减的 com_queue_time_function) */
-    if(p->pos != 0 && (HAL_GetTick() - p->last_tick) > COM_FRAME_CUTDOWN_MS)
+    if(p->pos != 0 && ((uint32_t)(esp_timer_get_time() / 1000) - p->last_tick) > COM_FRAME_CUTDOWN_MS)
     {
         g_com_rx_stale++;
         p->pos = 0;
     }
-    p->last_tick = HAL_GetTick();
+    p->last_tick = (uint32_t)(esp_timer_get_time() / 1000);
 
     for(i = 0; i < len; i++)
     {
@@ -2722,4 +2830,5 @@ void com_rx_feed(com_channel_e ch, uint8_t *data, uint16_t len)
         }
     }
 }
-/******************************************  (END OF FILE) **********************************************/
+
+/******************************************  (END OF FILE)  **********************************************/

@@ -17,9 +17,12 @@
 *********************************************************************************************************
 */
 #include "main.h"
+#include "esp_log.h"
 #include "onvif.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
+
+static const char *TAG = "onvif";
 
 #define ONVIF_DEBUG             0
 
@@ -73,7 +76,7 @@ static void onvif_thread(void *arg)
     
     LWIP_UNUSED_ARG(arg);
     
-    if(ONVIF_DEBUG) printf("create onvif \r\n");
+    if(ONVIF_DEBUG) ESP_LOGI(TAG, "create onvif ");
     
     while (1) 
     {
@@ -83,7 +86,7 @@ static void onvif_thread(void *arg)
             onvif_sock = socket(AF_INET, SOCK_DGRAM, 0);  // 创建socket
             if(onvif_sock < 0) 
             {
-                if(ONVIF_DEBUG) printf("sock error \r\n");
+                if(ONVIF_DEBUG) ESP_LOGI(TAG, "sock error ");
                 s_onvif_udp_reset = 1;
             }    
             else
@@ -107,7 +110,7 @@ static void onvif_thread(void *arg)
                     ret = setsockopt(onvif_sock,IPPROTO_IP,IP_ADD_MEMBERSHIP,&mreq_onvif,sizeof(mreq_onvif));
                     if(ret != 0 )
                     {    
-                        if(ONVIF_DEBUG) printf("MULTICAST_ADDR error:%d\r\n",ret);
+                        if(ONVIF_DEBUG) ESP_LOGI(TAG, "MULTICAST_ADDR error:%d",ret);
                     }                    
                     // 加入大华组播地址
                     mreq_dahua.imr_multiaddr.s_addr=inet_addr(DAHUA_MULTICAST_ADDR1); /*<! 多播组 IP 地址设置 */
@@ -115,7 +118,7 @@ static void onvif_thread(void *arg)
                     ret = setsockopt(onvif_sock,IPPROTO_IP,IP_ADD_MEMBERSHIP,&mreq_dahua,sizeof(mreq_dahua));
                     if(ret != 0 )
                     {    
-                        if(ONVIF_DEBUG) printf("DAHUA_MULTICAST_ADDR error:%d\r\n",ret);
+                        if(ONVIF_DEBUG) ESP_LOGI(TAG, "DAHUA_MULTICAST_ADDR error:%d",ret);
                     }                
                         
 //                    tv_out.tv_sec = 10;
@@ -134,7 +137,7 @@ static void onvif_thread(void *arg)
                     s_onvif_udp_status = LWIP_UDP_CONNECT;
                     ipcInfo.onvif_times = app_get_onvif_time();;
                     ipcInfo.search_flag |= ONVIF_INIT|ONVIF_START;
-                    if(ONVIF_DEBUG)  printf("onvif successed...\n");
+                    if(ONVIF_DEBUG)  ESP_LOGI(TAG, "onvif successed...");
                 }
             }
         }
@@ -142,7 +145,7 @@ static void onvif_thread(void *arg)
         {        
             if((ipcInfo.search_flag & ONVIF_INIT)== ONVIF_INIT )  // 初始化参数
             {
-                if(ONVIF_DEBUG)  printf("onvif_init...\n");
+                if(ONVIF_DEBUG)  ESP_LOGI(TAG, "onvif_init...");
                 ipcInfo.search_flag &=~ONVIF_INIT;
                 ipcInfo.ipc_protocol_status =  HIKVISION_P;//ONVIF_P;//HIKVISION_P;   //先使用海康协议搜索
                 ipcInfo.ipc_num = 0;        
@@ -156,13 +159,13 @@ static void onvif_thread(void *arg)
             else if((ipcInfo.search_flag & ONVIF_END)== ONVIF_END ) // 检测结束
             {
                 ipcInfo.search_flag &=~ONVIF_END;
-                if(ONVIF_DEBUG)  printf("onvif_search_end...\n");
+                if(ONVIF_DEBUG)  ESP_LOGI(TAG, "onvif_search_end...");
                 // ONVIF_IPC_NET_Detection_API();  // 判断网络
             }
         }            
         if(s_onvif_udp_reset == 1)                      // 重启tcp连接
         {
-            if(ONVIF_DEBUG) printf("onvif_CLOSE \r\n");
+            if(ONVIF_DEBUG) ESP_LOGI(TAG, "onvif_CLOSE ");
             s_onvif_udp_reset = 0;
             ipcInfo.onvif_times = 0;
             if (onvif_sock >= 0) { close(onvif_sock); onvif_sock = -1; }
@@ -194,7 +197,7 @@ int ONVIF_Search_API(int sockfd)
     switch(ipcInfo.ipc_protocol_status)
     {
         case HIKVISION_P:
-            if(ONVIF_DEBUG) printf("HIKVISION_P_start...\n");
+            if(ONVIF_DEBUG) ESP_LOGI(TAG, "HIKVISION_P_start...");
             ret = ONVIF_IPC_Bind_API(sockfd,HIKVISION_MULTICAST_PROT); // 连接端口
             if(ret ==0)
             {
@@ -217,7 +220,7 @@ int ONVIF_Search_API(int sockfd)
             break;
         
         case DAHUA_P:
-            if(ONVIF_DEBUG) printf("DAHUA_P_start...\n");
+            if(ONVIF_DEBUG) ESP_LOGI(TAG, "DAHUA_P_start...");
 
             for(uint8_t k = 0 ; k < 4; k++)
             {
@@ -253,7 +256,7 @@ int ONVIF_Search_API(int sockfd)
             break;
 
         case UNW_P:
-            if(ONVIF_DEBUG) printf("UNW_P_start...\n");    
+            if(ONVIF_DEBUG) ESP_LOGI(TAG, "UNW_P_start...");    
             ret = ONVIF_IPC_Bind_API(sockfd,UNW_MULTICAST_PROT); // 连接端口
             if(ret ==0)
             {        
@@ -276,7 +279,7 @@ int ONVIF_Search_API(int sockfd)
             break;
             
         case ONVIF_P:
-            if(ONVIF_DEBUG) printf("ONVIF_P_start...\n");
+            if(ONVIF_DEBUG) ESP_LOGI(TAG, "ONVIF_P_start...");
             ret = ONVIF_IPC_Bind_API(sockfd,MULTICAST_PROT); // 连接端口
             if(ret ==0)
             {    
@@ -303,7 +306,7 @@ int ONVIF_Search_API(int sockfd)
                 close(sockfd);
             ipcInfo.search_flag &=~ONVIF_START;
             ipcInfo.search_flag |= ONVIF_END;  // 搜索结束
-            if(ONVIF_DEBUG) printf("ipc_num...%d..\n",ipcInfo.ipc_num);
+            if(ONVIF_DEBUG) ESP_LOGI(TAG, "ipc_num...%d..",ipcInfo.ipc_num);
             break;
     }
     return 0;
@@ -381,7 +384,6 @@ int ONVIF_IPC_Search_API(int sockfd,char* ip,int port)
 //    char *searchstr;
     
 //    start_get_device_id(onvif_id);          // 获取芯片MAC地址
-//    // searchstr = (char *)mymalloc(SRAMIN,ONVIF_TX_BUFSIZE);  // 申请内存
 //    memset(onvif_search_buff,0,ONVIF_TX_BUFSIZE);
 //    searchstr = onvif_search_buff;
 //        
@@ -426,7 +428,6 @@ int ONVIF_IPC_Search_API(int sockfd,char* ip,int port)
     
     // printf("onvif_start:%s\n",onvif_search_data);
     
-    // myfree(SRAMIN,searchstr);   // 释放内存
     return ret;
 }
 
@@ -449,7 +450,6 @@ int HIKVISION_IPC_Search_API(int sockfd,char* ip,int port)
     char *searchstr;
     
     start_get_device_id_hex(onvif_id);          // 获取芯片MAC地址
-    // searchstr = (char *)mymalloc(SRAMIN,ONVIF_TX_BUFSIZE);  // 申请内存
     memset(onvif_search_buff,0,ONVIF_TX_BUFSIZE);
     searchstr = onvif_search_buff;
 
@@ -475,7 +475,6 @@ int HIKVISION_IPC_Search_API(int sockfd,char* ip,int port)
 
     ret = ONVIF_IPC_Send_API(sockfd,(char*)searchstr,length,ip,port);
     
-    // myfree(SRAMIN,searchstr);   // 释放内存
     return ret;
 }
 
@@ -525,7 +524,6 @@ int ONVIF_IPC_Recv_API(int sockfd,uint8_t cmd)
     char ret=0;
     ////
 
-    // rcvData = (char *)mymalloc(SRAMIN, ONVIF_RX_BUFSIZE);
     memset(onvif_recv_buff,0,ONVIF_RX_BUFSIZE);
     rcvData = onvif_recv_buff;
 
@@ -556,7 +554,6 @@ int ONVIF_IPC_Recv_API(int sockfd,uint8_t cmd)
     }    
     else{ len = -1; }
 
-    // myfree(SRAMIN, (void *)rcvData);
 
     return len;
 }
@@ -600,7 +597,7 @@ void onvif_get_ipc_param_info(char *buff, uint8_t *mac, char *model, uint8_t *br
     if (strstr(buff, "<MAC>") != NULL) {
         *brand = HIKVISION;
         mac_data = strstr(buff, "<MAC>") + 5;
-        if (!onvif_parse_mac_sep(mac_data, mac) && ONVIF_DEBUG) printf("hikvision mac parse err\n");
+        if (!onvif_parse_mac_sep(mac_data, mac) && ONVIF_DEBUG) ESP_LOGI(TAG, "hikvision mac parse err");
         model_data = strstr(buff, "<DeviceDescription>");
         if (model_data != NULL) {
             (void)sscanf(model_data, "<DeviceDescription>%31[^<]</DeviceDescription>", model);
@@ -677,7 +674,7 @@ void onvif_get_ipc_model_info(char *buff,char *string,uint8_t cmd)
         
         if(ret != 1)
         {
-            if(ONVIF_DEBUG) printf("onvif model error\r\n");
+            if(ONVIF_DEBUG) ESP_LOGI(TAG, "onvif model error");
         }
     }
     else    if(strstr(buff,"DeviceType") != NULL)
@@ -689,7 +686,7 @@ void onvif_get_ipc_model_info(char *buff,char *string,uint8_t cmd)
         
             if(ret != 1)
             {
-                if(ONVIF_DEBUG) printf("onvif model error\r\n");    
+                if(ONVIF_DEBUG) ESP_LOGI(TAG, "onvif model error");    
             }            
         }
     }    
@@ -702,47 +699,13 @@ void onvif_get_ipc_model_info(char *buff,char *string,uint8_t cmd)
             
             if(ret != 1)
             {
-                if(ONVIF_DEBUG) printf("onvif model error\r\n");
+                if(ONVIF_DEBUG) ESP_LOGI(TAG, "onvif model error");
             }
         }
     }
     else     
-        if(ONVIF_DEBUG) printf("onvif model error\r\n");    
+        if(ONVIF_DEBUG) ESP_LOGI(TAG, "onvif model error");    
     
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: onvif_get_ipc_brand_info
-*    功能说明: 获取摄像机品牌
-*    形    参: 
-*    返 回 值: 
-*********************************************************************************************************
-*/
-void onvif_get_ipc_brand_info(char *buff,uint8_t *brand,uint8_t cmd)  
-{
-
-    switch(cmd)
-    {
-        case HIKVISION_P:    
-            *brand = HIKVISION;
-        break;
-            
-        case DAHUA_P:    
-            *brand = DAHUA;
-        break;    
-    
-        case UNW_P:    
-            *brand = UNW;
-        break;    
-
-        case ONVIF_P:    
-            *brand = 4;
-        break;    
-            
-        default:    
-        break;    
-    }        
 }
 
 /*
@@ -825,7 +788,7 @@ unsigned char onvif_init(void)
 
     if (res != pdPASS)
     {
-        printf("onvif_thread: xTaskCreate failed\n");
+        ESP_LOGI(TAG, "onvif_thread: xTaskCreate failed");
         Onvif_Task_Handler = NULL;
         s_onvif_udp_status = LWIP_UDP_NO_CONNECT;
     }
@@ -848,7 +811,7 @@ void onvif_udp_start(void)
     s_onvif_udp_status = LWIP_UDP_INIT_CONNECT;
     memset(&ipcInfo, 0, sizeof(IPC_Info_t));  // 全部参数初始化为0
     onvif_init();
-    if(ONVIF_DEBUG)  printf("onvif_udp_start...\n");
+    if(ONVIF_DEBUG)  ESP_LOGI(TAG, "onvif_udp_start...");
     
 }
 /*
@@ -928,7 +891,7 @@ void onvif_search_timer_function(void)
         {
             ipcInfo.onvif_times = app_get_onvif_time();
             ipcInfo.search_flag |= ONVIF_START|ONVIF_INIT;
-            if(ONVIF_DEBUG)  printf("onvif_search_start...\n");
+            if(ONVIF_DEBUG)  ESP_LOGI(TAG, "onvif_search_start...");
         }
     }
 }
@@ -944,7 +907,7 @@ void onvif_search_start_function(void)
 {
     ipcInfo.onvif_times = app_get_onvif_time();
     ipcInfo.search_flag |= ONVIF_START|ONVIF_INIT;
-    if(ONVIF_DEBUG)  printf("onvif_search_start...\n");
+    if(ONVIF_DEBUG)  ESP_LOGI(TAG, "onvif_search_start...");
 }
 
 /*
@@ -1066,23 +1029,6 @@ int8_t onvif_match_ip(uint8_t *ip1,uint8_t *ip2)
         ret = -1;
 
     return ret;
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: onvif_get_ipc_mac_info
-*    功能说明: 获取指定发现槽位摄像机的 MAC 地址
-*    形    参: buff-兼容保留未使用 mac-输出 6 字节 MAC cmd-兼容保留未使用
-*    返 回 值: 无
-*********************************************************************************************************
-*/
-void onvif_get_ipc_mac_info(char *buff, uint8_t *mac, uint8_t cmd)
-{
-    LWIP_UNUSED_ARG(buff);
-    LWIP_UNUSED_ARG(cmd);
-    if (mac == NULL) return;
-    if (ipcInfo.ipc_num > 0) memcpy(mac, ipcInfo.ipc_param[0].mac, 6);
-    else memset(mac, 0, 6);
 }
 
 /******************************************  (END OF FILE) **********************************************/

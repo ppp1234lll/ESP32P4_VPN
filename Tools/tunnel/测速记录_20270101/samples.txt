@@ -1,0 +1,34 @@
+---- A ----
+tunnel: state=CONNECTED streams=0 bytes=68 enable=1
+> tun tcp
+TCP t=60165 id=1 valid=1 cwnd=4426 wnd=29200 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=1
+PATH t=60165 app=0 zin=0 zout=0 comp_us=0 tx=46 ack=46 usb=6157 usb_us=3845 err=0 busy=0
+> tun signal
+SIGNAL +CESQ:99,99,255,255,8,38
+> tun ping
+PING replies=5/5 ms=147,24,68,58,34
+> tun lan 1 /static/js/public~d3fcabb2.js
+LAN bytes=1420071 conn_ms=2 first_ms=17 total_ms=240 kbps=47335
+> tun lan 1 /static/js/public~d3fcabb2.js
+LAN bytes=1420071 conn_ms=2 first_ms=11 total_ms=238 kbps=47733
+> tun test 1
+WAN failed lanes=1 ack=0 elapsed_ms=95 errno=119
+DIAG failed: tun ping | lan <1-6> /static/... | test <1|2|4>
+> tun tcp
+TCP t=0 id=0 valid=0 cwnd=0 wnd=0 flight=0 free=0 retry=0 rto=0 ack_kib=0 q=0 lz=0
+PATH t=0 app=0 zin=0 zout=0 comp_us=0 tx=0 ack=0 usb=0 usb_us=0 err=0 busy=0
+tunnel: state=RETRY streams=0 bytes=68 enable=1
+---- B ----
+tunnel: state=CONNECTED streams=0 bytes=106 enable=1
+> tun tcp
+TCP t=81972 id=2 valid=1 cwnd=4411 wnd=29200 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=1
+PATH t=81972 app=0 zin=0 zout=0 comp_us=0 tx=77 ack=31 usb=28989 usb_us=19614 err=0 busy=0
+> tun test 1
+W (84378) cam_tunnel: server closed connection
+W (84378) cam_tunnel: down err=-1
+WAN failed lanes=1 ack=0 elapsed_ms=161 errno=119
+DIAG failed: tun ping | lan <1-6> /static/... | test <1|2|4>
+> tun tcp
+TCP t=0 id=0 valid=0 cwnd=0 wnd=0 flight=0 free=0 retry=0 rto=0 ack_kib=0 q=0 lz=0
+PATH t=0 app=0 zin=0 zout=0 comp_us=0 tx=0 ack=0 usb=0 usb_us=0 err=0 busy=0
+tunnel: state=RETRY streams=0 bytes=106 enable=1

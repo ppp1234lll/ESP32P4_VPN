@@ -2,7 +2,7 @@
 *********************************************************************************************************
 *    函 数 名: UDP 组播模块
 *    功能说明: udp_multicast.c（移植自参考工程 Middlewares/lwip/lwip_app/udp_multicast/udp_multicast.c）
-*    形    参: V1.0
+*    形    参: V1.2
 *    返 回 值: 按 local.multicast_ip/multicast_port 加入组播组并收发 UDP 报文
 *    修改记录 :
 *        版本号   日期          作者     说明
@@ -11,13 +11,17 @@
 *                                     未在本工程移植，改为接收回调 + 最近一包缓存接口；发送数据内部拷贝防悬空指针
 *        V1.1    2026-12-28   --       修复组播目的地址 htonl 表达式多余右括号；临界区改带 portMUX_TYPE
 *                                     参数的 taskENTER_CRITICAL/taskEXIT_CRITICAL（适配 ESP-IDF SMP）
+*        V1.2    2026-12-31   --       使用 strlcpy 保存组播地址，确保字符串以零结尾
 *********************************************************************************************************
 */
 #include "main.h"
+#include "esp_log.h"
 #include "udp_multicast.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 #include "lwip/igmp.h"
+
+static const char *TAG = "udp_multicast";
 
 #define UDP_MULTICAST_PRIO          (6)
 #define UDP_MULTICAST_STK_SIZE      (4096U)     /* ESP-IDF xTaskCreate 栈单位为字节 */
@@ -95,7 +99,7 @@ static int udp_multicast_join_group(int sock)
     local_addr.sin_addr.s_addr = htonl(INADDR_ANY);
     local_addr.sin_port = htons((uint16_t)mc_port);
     if (bind(sock, (struct sockaddr *)&local_addr, sizeof(local_addr)) != 0) {
-        printf("udp_multicast bind port %lu failed\n", (unsigned long)mc_port);
+        ESP_LOGI(TAG, "udp_multicast bind port %lu failed", (unsigned long)mc_port);
         return -1;
     }
 
@@ -113,11 +117,11 @@ static int udp_multicast_join_group(int sock)
             mreq.imr_interface.s_addr = htonl(INADDR_ANY);
         }
         if (setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
-            printf("udp_multicast IP_ADD_MEMBERSHIP %s failed\n", mc_str);
+            ESP_LOGI(TAG, "udp_multicast IP_ADD_MEMBERSHIP %s failed", mc_str);
             return -1;
         }
     }
-    (void)strncpy(s_udp_mc_param.ip, mc_str, sizeof(s_udp_mc_param.ip) - 1);
+    (void)strlcpy(s_udp_mc_param.ip, mc_str, sizeof(s_udp_mc_param.ip));
     return 0;
 }
 
@@ -220,7 +224,7 @@ static void udp_multicast_thread(void *arg)
             }
         }
 
-        FeedFwdgt();
+        wdt_feed();
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 }

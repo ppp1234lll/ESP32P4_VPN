@@ -23,6 +23,7 @@
 # Build artifacts and directories
 **/build/
 build/
+debug/
 *.o
 *.a
 *.out

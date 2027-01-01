@@ -7,6 +7,8 @@
 *        V1.1    2026-12-26   --       新增 ethernet_get_netif / ethernet_get_eth_handle 供业务层 DHCP/Ping 使用
 *        V1.2    2026-12-28   --       删除 DHCP 客户端自动获取（初始化即关闭 DHCP，插拔网线不再重启 DHCP），
 *                                      新增 ethernet_set_static_ip / ethernet_set_mac_address 固定参数配置
+*        V1.3    2026-12-31   --       新增 ethernet_get_mac 读取当前以太网 MAC（业务上报直接调用，不再经兼容层）
+*        V1.4    2026-12-31   --       大接收帧转存 PSRAM，避免多路 TCP 接收队列占满内部 RAM
 *********************************************************************************************************
 */
 #include "ethernet.h"
@@ -18,12 +20,42 @@
 #include "esp_eth.h"
 #include "esp_event.h"
 #include "esp_mac.h"
+#include "esp_heap_caps.h"
 #include "ping/ping_sock.h"
 
 static const char *TAG = "ethernet";
 static esp_eth_handle_t s_eth;
 static esp_netif_t *s_netif;
 static atomic_bool s_pinging;
+
+#if CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP && !CONFIG_ESP_NETIF_L2_TAP
+/*
+*********************************************************************************************************
+*    函 数 名: ethernet_input_psram
+*    功能说明: EMAC 已从 DMA 拷出普通 malloc 帧。lwIP 零拷贝接收会一直持有该帧直到应用读取，
+*              大帧转存到 PSRAM 后交给原 netif，保留原 glue 的 free 回调。小帧及分配失败时原样提交。
+*    形    参: handle - 驱动句柄  buffer/length - 以太网帧  priv - 网卡  info - 扩展信息
+*    返 回 值: esp_netif_receive 的处理结果
+*********************************************************************************************************
+*/
+static esp_err_t ethernet_input_psram(esp_eth_handle_t handle, uint8_t *buffer, uint32_t length,
+                                      void *priv, void *info)
+{
+    (void)handle;
+    (void)info;
+    if (length > 256u && buffer != NULL)
+    {
+        uint8_t *frame = heap_caps_malloc(length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (frame != NULL)
+        {
+            memcpy(frame, buffer, length);
+            free(buffer);
+            buffer = frame;
+        }
+    }
+    return esp_netif_receive((esp_netif_t *)priv, buffer, length, NULL);
+}
+#endif
 
 /*
 *********************************************************************************************************
@@ -142,6 +174,10 @@ esp_err_t ethernet_init(void)
     glue = esp_eth_new_netif_glue(s_eth);
     ESP_GOTO_ON_FALSE(glue, ESP_FAIL, fail, TAG, "Netif glue creation failed");
     ESP_GOTO_ON_ERROR(esp_netif_attach(s_netif, glue), fail, TAG, "Netif attach failed");
+#if CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP && !CONFIG_ESP_NETIF_L2_TAP
+    ESP_GOTO_ON_ERROR(esp_eth_update_input_path_info(s_eth, ethernet_input_psram, s_netif),
+                      fail, TAG, "Ethernet RX path failed");
+#endif
 
     /* 固定 IP 模式：立即关闭 DHCP 客户端（dhcpc_status 置为 STOPPED，后续插拔网线事件不会再启动 DHCP） */
     esp_err_t dhcp_ret = esp_netif_dhcpc_stop(s_netif);
@@ -314,6 +350,27 @@ esp_netif_t *ethernet_get_netif(void)
 void *ethernet_get_eth_handle(void)
 {
     return (void *)s_eth;
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: ethernet_get_mac
+*    功能说明: 读取当前以太网 MAC 地址（EMAC 驱动未就绪时回退 eFuse 中的出厂 MAC）
+*    形    参: @mac : 输出 6 字节 MAC
+*    返 回 值: ESP_OK 成功，其它失败
+*********************************************************************************************************
+*/
+esp_err_t ethernet_get_mac(uint8_t mac[6])
+{
+    if (mac == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_eth != NULL && esp_eth_ioctl(s_eth, ETH_CMD_G_MAC_ADDR, mac) == ESP_OK)
+    {
+        return ESP_OK;
+    }
+    return esp_read_mac(mac, ESP_MAC_ETH);
 }
 
 /* ***************************** shell 命令 eth，显示网口状态 ***************************** */

@@ -28,6 +28,28 @@
 *                                      atoi 行为，空数值统一按 0 处理、空 IP 统一按 0.0.0.0 处理
 *        V1.8    2026-12-29   --       mp_req_load 去掉 POST body 超时重试 3 次（原最坏阻塞 httpd 4 个读超时
 *                                      周期），超时立即返回失败，配合 httpd recv_wait_timeout=3s 防慢连接拖死全站
+*        V1.9    2026-12-31   --       拍照测试 photo_take 改为异步触发 camera_photo（抓拍存 SD + 上传平台），
+*                                      cameraPhoto 查询增加 photo_busy/upload_state/upload_ret 字段
+*        V1.10   2026-12-31   --       photo_take 返回提示按 configUSE_PHOTO_UPLOAD 宏区分（宏为 0 时仅提示保存到 SD 卡）
+*        V1.11   2026-12-31   --       VACollection / sensorCollection 改直读 ctrl_board 状态镜像（不再引用已删除的
+*                                     det 传感器/电量 getter），无有效值显 "--"；门状态文案修正为控制板口径 1=关 2=开；
+*                                     控制板仅 3 路支路，第 4~8 路标“不支持”
+*        V1.12   2026-12-31   --       删除开关页 s_sw_pulse_until_ms 假状态，sw1~sw3 直读控制板 RELAY 镜像；
+*                                     switch 命令改经 app_power_ctrl_function 下发真实 0xD1，失败返回对应错误码；
+*                                     防雷器状态改查控制板 ERR 中 0x30700000（防雷失效）故障码，删除 app_get_ln_status 桩
+*        V1.13   2026-12-31   --       switch 命令支持每路三动作 swN_act=1开/2关/3重启（兼容旧 swN_switch=1 等同重启），
+*                                     经 app_power_ctrl_function 下发 0xD1 status=1/0/2；提示语区分动作与失败通道
+*        V1.14   2026-12-31   --       4G 隧道页适配 raw 隧道：去掉“当前4G为AT模式，隧道转发未启用”旧提示；新增
+*                                     tun_streams（当前并发路数，取 cam_tunnel_get_stat）
+*        V1.14   2026-12-31   --       纠正 DS 门状态映射：按采集板源码实证 1=开 / 2=关（原误按 T113 文档写成 1关/2开，
+*                                     导致开门 DS=1 显示成“关闭”）；同页去掉 dcin 写死 0.00（宏关显示“不支持”）、
+*                                     水浸未收到事件前显 "--" 不冒称正常；防雷优先按控制板 SPD（2=失效/1=正常）显示
+*        V1.15   2027-01-01   --       新增 4G 流程页 modem_sim1/modem_sim2 指令：调用 gsm_request_sim_switch 异步切换
+*                                      SIM1 外置插卡 / SIM2 贴片卡（切换后重新选卡注册并持久化首选卡槽）
+*        V1.16   2027-01-01   --       4G 隧道页 tun_target 改为只读自动同步：忽略保存请求中的 tun_target 且不再
+*                                      因目标摄像机 IP 校验阻塞隧道参数保存（当前值由 cam_tunnel link_open 同步）
+*        V1.17   2027-01-01   --       系统操作 updatelwip/updategprs 改用 update_start_server_ota 并检查返回码，
+*                                      启动失败如实返回 400 错误而非误报“已触发”
 *    Copyright (C), 2026-2026, 蜂鸟 www.flybee.com
 *********************************************************************************************************
 */
@@ -42,6 +64,8 @@
 #include "esp_partition.h"
 #include "nvs.h"
 #include "sdcard.h"
+#include "ml353_rndis.h"
+#include "lwip/ip4_addr.h"
 #include "bsp_elock.h"
 #include "gps.h"
 #include "cam_tunnel.h"
@@ -88,7 +112,6 @@ static mp_crypto_cfg_t s_crypto = {
 };
 static bool s_crypto_loaded = false;
 static uint32_t s_sd_mount_retry_ms = 0;
-static uint32_t s_sw_pulse_until_ms[MP_RELAY_UI_NUM] = {0};  /* 开关页点击后 15s 断电复位指示 */
 
 /* ------------------------------- 通用 JSON/HTTP 辅助函数 ------------------------------- */
 static esp_err_t mp_send_json(httpd_req_t *req, const char *status, const char *json, int len)
@@ -379,34 +402,67 @@ static bool mp_build_page_data(const char *page, wjw_t *w)
     }
 
     if (strcmp(page, "VACollection") == 0) {
-        /* 总 + 8 通道（本工程 RELAY_NUM=6，7/8 通道如实标不支持，与参考 #else ssi_unsupport 一致） */
+        /* 电气量由控制板采集：总 4 项 + 控制板 3 路支路；控制板无 4~8 路如实标不支持，无有效值显 "--" */
         char tmp[24];
+        ctrl_board_status_t cb;
+        bool cb_ok = ctrl_board_snapshot(&cb);
         static const char *const total_keys[4] = { "vol", "cur", "power", "elec" };
+        double total_val[4] = { 0.0, 0.0, 0.0, 0.0 };
+        bool total_valid[4] = { false, false, false, false };
+
+        if (cb_ok) {
+            total_val[0] = (double)cb.data.V;         total_valid[0] = (cb.valid.V != 0U);
+            total_val[1] = (double)cb.data.A;         total_valid[1] = (cb.valid.A != 0U);
+            total_val[2] = atof(cb.data.APOWER);      total_valid[2] = (cb.data.APOWER[0] != '\0');
+            total_val[3] = atof(cb.data.AKW);         total_valid[3] = (cb.data.AKW[0] != '\0');
+        }
         for (int t = 0; t < 4; t++) {
-            snprintf(tmp, sizeof(tmp), "%.2f", det_get_total_energy_handler((uint8_t)t));
+            if (total_valid[t]) {
+                snprintf(tmp, sizeof(tmp), "%.2f", total_val[t]);
+            } else {
+                snprintf(tmp, sizeof(tmp), "--");
+            }
             wjw_kv_str(w, total_keys[t], tmp);
         }
         for (int ch = 1; ch <= 8; ch++) {
             for (int t = 0; t < 4; t++) {
                 char key[12];
+                bool ok = false;
+                double val = 0.0;
+
                 snprintf(key, sizeof(key), "%s%d", (t == 0) ? "vol" : (t == 1) ? "cur" : (t == 2) ? "power" : "elec", ch);
-                if (ch - 1 >= RELAY_NUM) {
+                if (ch - 1 >= 3) {
                     wjw_kv_str(w, key, "不支持");
-                } else {
-                    snprintf(tmp, sizeof(tmp), "%.2f", det_get_output_energy_handler((uint8_t)(ch - 1), (uint8_t)t));
-                    wjw_kv_str(w, key, tmp);
+                    continue;
                 }
+                if (cb_ok) {
+                    switch (t) {
+                        case 0: ok = (cb.valid.CHV != 0U);   val = (double)cb.data.CHV[ch - 1];   break;
+                        case 1: ok = (cb.valid.CHA != 0U);   val = (double)cb.data.CHA[ch - 1];   break;
+                        case 2: ok = (cb.valid.POWER != 0U); val = (double)cb.data.POWER[ch - 1]; break;
+                        default: ok = (cb.valid.ELEC != 0U); val = (double)cb.data.ELEC[ch - 1];  break;
+                    }
+                }
+                if (ok) {
+                    snprintf(tmp, sizeof(tmp), "%.2f", val);
+                } else {
+                    snprintf(tmp, sizeof(tmp), "--");
+                }
+                wjw_kv_str(w, key, tmp);
             }
         }
         return true;
     }
 
     if (strcmp(page, "switchStatus") == 0) {
-        uint32_t now = HAL_GetTick();
+        /* 直读控制板三路继电器镜像：RELAY 1=吸合(开) 2=断开(关)；控制板仅 3 路，第 4~8 路恒 0 */
+        ctrl_board_status_t cb;
+        bool cb_ok = ctrl_board_snapshot(&cb) && cb.valid.RELAY;
+
         for (int i = 0; i < MP_RELAY_UI_NUM; i++) {
             char key[8];
+            int on = (cb_ok && i < 3 && cb.data.RELAY[i] == 1) ? 1 : 0;
             snprintf(key, sizeof(key), "sw%d", i + 1);
-            int on = (s_sw_pulse_until_ms[i] != 0 && (int32_t)(s_sw_pulse_until_ms[i] - now) > 0) ? 1 : 0;
             wjw_kv_int(w, key, on);
         }
         return true;
@@ -414,19 +470,37 @@ static bool mp_build_page_data(const char *page, wjw_t *w)
 
     if (strcmp(page, "sensorCollection") == 0) {
         char tmp[32];
-        data_collection_t *dc = (data_collection_t *)det_get_collect_data();
-        uint8_t door = det_get_cabinet_door_status();
-        const char *door_txt = (door == 1) ? "开启" : (door == 2) ? "关闭" : "关闭";
-        snprintf(tmp, sizeof(tmp), "%.2f℃", det_get_inside_temp());
+        ctrl_board_status_t cb;
+        bool cb_ok = ctrl_board_snapshot(&cb);
+        /* 采集板源码口径 DS（com.c: key_s[DOOR_KEY] ? 1 : 2，PA9 高=开门）：1=开 / 2=关 */
+        const char *door_txt = "--";
+        if (cb_ok && cb.valid.DS) {
+            door_txt = (cb.data.DS == 1) ? "开启" : (cb.data.DS == 2) ? "关闭" : "--";
+        }
+
+        if (cb_ok && cb.valid.T) { snprintf(tmp, sizeof(tmp), "%.2f℃", (double)cb.data.T); }
+        else                     { snprintf(tmp, sizeof(tmp), "--"); }
         wjw_kv_str(w, "temp", tmp);
-        snprintf(tmp, sizeof(tmp), "%.1f%%", det_get_inside_humi());
+
+        if (cb_ok && cb.valid.H) { snprintf(tmp, sizeof(tmp), "%.1f%%", (double)cb.data.H); }
+        else                     { snprintf(tmp, sizeof(tmp), "--"); }
         wjw_kv_str(w, "humi", tmp);
-        mp_kv_f(w, "pose", "%u", (unsigned)det_get_cabinet_posture());
+
+        if (cb_ok && cb.valid.P) { mp_kv_f(w, "pose", "%ld", (long)cb.data.P); }
+        else                     { wjw_kv_str(w, "pose", "--"); }
         wjw_kv_str(w, "door", door_txt);
-        wjw_kv_str(w, "spd", app_get_ln_status() ? "故障/动作" : "正常");
-        wjw_kv_str(w, "water", det_get_water_status() ? "水浸告警" : "正常");
-        mp_kv_f(w, "ld", "%u mA", (unsigned)det_get_miu_value());
-        mp_kv_f(w, "dcin", "%.2f", dc ? (double)dc->dcin_voltage : 0.0);
+        wjw_kv_str(w, "spd", (cb_ok && cb.valid.SPD) ? (cb.data.SPD == 2 ? "故障/动作" : "正常") :
+                            ((cb_ok && cb.valid.ERR) ? (strstr(cb.data.ERR, "30700000") ? "故障/动作" : "正常") : "--"));
+        /* 采集板 WATER 由 0xC2 事件上报（1=水浸/0=正常）；未收到过事件不冒称“正常” */
+        if (cb_ok && cb.valid.WATER) { wjw_kv_str(w, "water", cb.data.WATER != 0 ? "水浸告警" : "正常"); }
+        else                         { wjw_kv_str(w, "water", "--"); }
+        if (cb_ok && cb.valid.MIU) { mp_kv_f(w, "ld", "%ld mA", (long)cb.data.MIU); }
+        else                       { wjw_kv_str(w, "ld", "--"); }
+#if (configUSE_DC_IN == 1)
+        wjw_kv_str(w, "dcin", "--");    /* 控制板 0xE1 不上报直流电压，本机直流采集已移除，不伪造 0.00 */
+#else
+        wjw_kv_str(w, "dcin", "不支持"); /* 与参考 ssi_unsupport 一致 */
+#endif
         wjw_kv_str(w, "elock", elock_is_locked() ? "已锁定" : "已开锁");
         return true;
     }
@@ -520,20 +594,25 @@ static bool mp_build_page_data(const char *page, wjw_t *w)
             snprintf(addr, sizeof(addr), "%s:%lu", (const char *)rem->outside_iporname, (unsigned long)rem->outside_port);
         }
 
-#if (configUSE_ECM_COMM == 1)
-        wjw_kv_str(w, "mode", "USB ECM");
-        wjw_kv_str(w, "usb_link", "已连接");
-        wjw_kv_str(w, "usb_speed", "高速480Mbps");
-#else
-        wjw_kv_str(w, "mode", "AT指令 (esp_modem)");
-        wjw_kv_str(w, "usb_link", "未使用（UART AT模式）");
-        wjw_kv_str(w, "usb_speed", "--");
-#endif
+        /* 4G 数据面为 USB RNDIS 网卡（USB FS OTG1），AT 控制仍在 UART4 */
+        wjw_kv_str(w, "mode", "USB RNDIS (UART AT)");
+        wjw_kv_str(w, "usb_link", ml353_rndis_is_link_up() ? "已连接" : "未连接");
+        wjw_kv_str(w, "usb_speed", "USB FS 12Mbps");
+        char mac_str[32] = "--";
+        ml353_rndis_get_mac_str(mac_str, sizeof(mac_str));
+        wjw_kv_str(w, "ecm_mac", mac_str);
+        char gw_str[20] = "--";
+        esp_netif_t *rn_netif = ml353_rndis_get_netif();
+        if (rn_netif != NULL) {
+            esp_netif_ip_info_t ip_info;
+            if (esp_netif_get_ip_info(rn_netif, &ip_info) == ESP_OK && !ip4_addr_isany(&ip_info.gw)) {
+                snprintf(gw_str, sizeof(gw_str), "%s", ip4addr_ntoa((const ip4_addr_t *)&ip_info.gw));
+            }
+        }
+        wjw_kv_str(w, "ecm_gw", gw_str);
         wjw_kv_str(w, "sign", b1);
         wjw_kv_str(w, "gprs", b2);
-        wjw_kv_str(w, "ecm_ip", snap.ip[0] ? snap.ip : "--");
-        wjw_kv_str(w, "ecm_gw", "--");
-        wjw_kv_str(w, "ecm_mac", "--");
+        wjw_kv_str(w, "ecm_ip", ml353_rndis_is_up() ? ml353_rndis_get_ip() : "--");
         wjw_kv_str(w, "server", snap.tcp_state == 1 ? "已连接平台" : "未连接");
         wjw_kv_str(w, "server_addr", addr);
         wjw_kv_str(w, "iccid", snap.ccid[0] ? snap.ccid : (const char *)gsm_get_sim_ccid_function());
@@ -605,7 +684,8 @@ static bool mp_build_page_data(const char *page, wjw_t *w)
     if (strcmp(page, "tunnelSetting") == 0) {
         tunnel_param_t *tp = app_get_tunnel_param_function();
         uint32_t blocked = 0, bytes = 0;
-        cam_tunnel_get_stat(&blocked, &bytes, NULL);
+        uint8_t streams = 0;
+        cam_tunnel_get_stat(&blocked, &bytes, &streams);
         const char *st = "未启用";
         switch (cam_tunnel_get_state()) {
             case CAM_TUNNEL_ST_WAIT_NET:   st = "等待4G网卡"; break;
@@ -619,8 +699,6 @@ static bool mp_build_page_data(const char *page, wjw_t *w)
         uint8_t tgt = (tp->mode <= CAM_TUNNEL_CAM_MAX) ? tp->mode : 0;
         if (tp->enable != 0 && tgt != 0 && cam_tunnel_get_cam_state((uint8_t)(tgt - 1)) == CAM_TUNNEL_CAM_FAIL) {
             snprintf(st_full, sizeof(st_full), "%s，摄像机IP不通", st);
-        } else if (tp->enable != 0 && configUSE_ECM_COMM == 0) {
-            snprintf(st_full, sizeof(st_full), "%s（当前4G为AT模式，隧道转发未启用）", st);
         } else {
             snprintf(st_full, sizeof(st_full), "%s", st);
         }
@@ -631,6 +709,7 @@ static bool mp_build_page_data(const char *page, wjw_t *w)
         wjw_kv_int(w, "tun_target", tgt);
         wjw_kv_str(w, "tun_state", st_full);
         wjw_kv_uint(w, "tun_blk", blocked);
+        wjw_kv_uint(w, "tun_streams", streams);
         wjw_kv_uint(w, "tun_bytes", bytes);
         return true;
     }
@@ -640,6 +719,9 @@ static bool mp_build_page_data(const char *page, wjw_t *w)
         wjw_kv_uint(w, "photo_size", uvc_photo_get_size());
         wjw_kv_str(w, "photo_path", uvc_photo_get_path()[0] ? uvc_photo_get_path() : "--");
         wjw_kv_int(w, "photo_ready", uvc_photo_is_camera_ready() ? 1 : 0);
+        wjw_kv_int(w, "photo_busy", camera_photo_is_busy() ? 1 : 0);
+        wjw_kv_str(w, "upload_state", camera_photo_get_upload_state());
+        wjw_kv_int(w, "upload_ret", camera_photo_get_last_ret());
         return true;
     }
 
@@ -684,8 +766,8 @@ static bool mp_build_page_data(const char *page, wjw_t *w)
 
     if (strcmp(page, "sdStorage") == 0) {
         bool inserted = sdcard_is_inserted();
-        if (inserted && !sdcard_is_mounted() && (uint32_t)(HAL_GetTick() - s_sd_mount_retry_ms) > 10000U) {
-            s_sd_mount_retry_ms = HAL_GetTick();
+        if (inserted && !sdcard_is_mounted() && (uint32_t)((uint32_t)(esp_timer_get_time() / 1000) - s_sd_mount_retry_ms) > 10000U) {
+            s_sd_mount_retry_ms = (uint32_t)(esp_timer_get_time() / 1000);
             (void)sdcard_init();
         }
         sdcard_card_info_t ci;
@@ -1086,19 +1168,8 @@ static bool save_tunnel(const mp_req_t *r, char *err, size_t err_cap)
         }
         snprintf(t.token, sizeof(t.token), "%.31s", s);
     }
-    if (mp_has_key(r->body, r->toks, "tun_target")) {
-        long m; if (!mp_int_val(r->body, r->toks, "tun_target", 0, 6, &m)) { snprintf(err, err_cap, "转发目标取值无效"); return false; }
-        t.mode = (uint8_t)m;
-    }
-    /* 与参考一致：转发目标为摄像机时必须已配置有效 IP */
-    if (t.enable && t.mode >= 1 && t.mode <= MP_CAM_NUM) {
-        uint8_t ip[4] = {0};
-        app_get_camera_function(ip, (uint8_t)(t.mode - 1));
-        if ((ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0)) {
-            snprintf(err, err_cap, "目标摄像机%d未配置 IP，请先在“摄像头参数”页配置", (int)t.mode);
-            return false;
-        }
-    }
+    /* tun_target 为只读自动同步项（随 PC 助手通道在 link_open 中更新内存 mode），保存其它隧道参数时忽略它，
+     * 也不因同步目标阻塞服务器地址等无关参数的保存；目标可达性在建流时由 tun_target_get 判定。 */
     app_set_tunnel_param_function(t);
     return true;
 }
@@ -1298,6 +1369,7 @@ static esp_err_t h_mcu_cmd(httpd_req_t *req)
     }
 
     char err[128] = {0};
+    char msg_buf[192] = {0};
     bool ok = true;
     const char *msg = "保存成功";
 
@@ -1325,45 +1397,85 @@ static esp_err_t h_mcu_cmd(httpd_req_t *req)
         }
     }
     else if (strcmp(cmd, "photo_take") == 0) {
-        int rc = uvc_photo_capture();
-        const char *why = "拍照成功，已保存到 SD 卡";
-        switch (rc) {
-            case 0: break;
-            case 1: snprintf(err, sizeof(err), "未检测到 USB 摄像头（请确认摄像头已接入 USB 口且 UVC 已启动）"); break;
-            case 2: snprintf(err, sizeof(err), "等待图像帧超时（3秒无新帧）"); break;
-            case 3: snprintf(err, sizeof(err), "获取到的图像不是有效 JPEG"); break;
-            case 5: snprintf(err, sizeof(err), "SD 卡未插入或未挂载（照片需要保存到 SD 卡）"); break;
-            case 6: snprintf(err, sizeof(err), "SD 卡写入失败"); break;
-            default: snprintf(err, sizeof(err), "拍照失败"); break;
-        }
+        /* 改为后台异步执行“抓拍->存SD->上传平台”，避免 httpd 任务同步等待网络上传导致请求超时 */
+        int trig = camera_photo_trigger(CAMERA_PHOTO_SRC_WEB);
         mp_req_free(&r);
-        if (rc != 0) return mp_send_err(req, "400 Bad Request", err);
-        return mp_send_msg(req, why);
+        if (trig == 1) {
+            return mp_send_err(req, "400 Bad Request", "未检测到 USB 摄像头（请确认摄像头已接入 HS USB 口且 UVC 已启动）");
+        }
+        if (trig == -1) {
+            return mp_send_err(req, "400 Bad Request", "正在抓拍或上传中，请稍候再试");
+        }
+#if (configUSE_PHOTO_UPLOAD == 1)
+        return mp_send_msg(req, "已触发抓拍：照片将保存到 SD 卡并上传平台，请稍候刷新查看状态");
+#else
+        return mp_send_msg(req, "已触发抓拍：照片将保存到 SD 卡（图片上传宏 configUSE_PHOTO_UPLOAD=0，已关闭上传）");
+#endif
     }
     else if (strcmp(cmd, "switch") == 0) {
-        /* 对齐单片机 swN_switch：单片机本体继电器停用；P4 对 1~6 路触发真实断电复位脉冲 */
-        int acted = 0;
-        for (int i = 1; i <= MP_RELAY_UI_NUM; i++) {
-            char k[16];
-            snprintf(k, sizeof(k), "sw%d_switch", i);
-            long on = 0;
-            if (mp_int_val(r.body, r.toks, k, 0, 1, &on) && on == 1) {
-                if (i <= RELAY_NUM) {
-                    app_opeare_relay_function((uint8_t)i);
-                    s_sw_pulse_until_ms[i - 1] = HAL_GetTick() + 15000U;
-                    acted++;
-                }
+        /* 开关状态页每路支持三种动作：开(act=1) / 关(act=2) / 重启(act=3)。
+         * 请求字段 swN_act=1/2/3；兼容旧前端 swN_switch=1（等同重启 act=3）。
+         * 对控制板 1~3 路下发 0xD1 status=1/0/2；指令真正入队才算成功。 */
+        int req_cnt = 0;
+        int ok_cnt = 0;
+        int last_rc = 0;
+        int last_ch = 0;
+        int last_act = 0;
+        for (int i = 1; i <= 3; i++) {
+            char ka[16] = {0};
+            char ks[16] = {0};
+            long act = 0;
+            long sw = 0;
+            snprintf(ka, sizeof(ka), "sw%d_act", i);
+            snprintf(ks, sizeof(ks), "sw%d_switch", i);
+            bool has_act = mp_int_val(r.body, r.toks, ka, 1, 3, &act);
+            bool has_sw = mp_int_val(r.body, r.toks, ks, 0, 1, &sw);
+            if (!has_act && !(has_sw && sw == 1)) continue;
+            if (!has_act) act = 3;
+            req_cnt++;
+            int rc = app_power_ctrl_function((uint8_t)i, (uint8_t)act);
+            if (rc == 0) {
+                ok_cnt++;
+            } else {
+                last_rc = rc;
+                last_ch = i;
+                last_act = (int)act;
             }
         }
-        msg = (acted > 0) ? "已触发对应通道断电 15 秒复位（本机输出通道为复位控制）" : "继电器开关状态已刷新（第7/8路超出本机6路输出范围）";
+        if (req_cnt == 0) {
+            msg = "未选择可控制的继电器（仅第 1~3 路接在控制板，动作码 1=开/2=关/3=重启）";
+        } else if (ok_cnt == req_cnt) {
+            snprintf(msg_buf, sizeof(msg_buf), "已向控制板下发 0xD1 指令（%d 路），继电器状态以回读镜像为准", ok_cnt);
+            msg = msg_buf;
+        } else if (last_rc == -4) {
+            mp_req_free(&r);
+            return mp_send_err(req, "503 Service Unavailable", "控制板链路未连接，未执行继电器动作");
+        } else if (last_rc == -3) {
+            mp_req_free(&r);
+            return mp_send_err(req, "409 Conflict", "上一笔继电器命令正在执行，请 2 秒后重试");
+        } else {
+            snprintf(msg_buf, sizeof(msg_buf), "继电器 %d 动作 %d 下发失败", last_ch, last_act);
+            mp_req_free(&r);
+            return mp_send_err(req, "500 Internal Server Error", msg_buf);
+        }
     }
     else if (strcmp(cmd, "updatelwip") == 0) {
-        if (update_get_mode_function() != UPDATE_MODE_NULL) msg = "OTA 升级任务已在运行中";
-        else { update_set_update_mode(UPDATE_MODE_LWIP); msg = "已触发有线网络系统升级"; }
+        esp_err_t ota_rc = update_start_server_ota(UPDATE_MODE_LWIP);
+        if (ota_rc != ESP_OK) {
+            ok = false;
+            snprintf(err, sizeof(err), "有线升级启动失败：%s（确认网线已连接且不在升级中）", esp_err_to_name(ota_rc));
+        } else {
+            msg = "已触发有线网络系统升级，进度请查看下方 OTA 卡片";
+        }
     }
     else if (strcmp(cmd, "updategprs") == 0) {
-        if (update_get_mode_function() != UPDATE_MODE_NULL) msg = "OTA 升级任务已在运行中";
-        else { update_set_update_mode(UPDATE_MODE_GPRS); msg = "已触发 4G 无线系统升级"; }
+        esp_err_t ota_rc = update_start_server_ota(UPDATE_MODE_GPRS);
+        if (ota_rc != ESP_OK) {
+            ok = false;
+            snprintf(err, sizeof(err), "4G 升级启动失败：%s（确认 4G 已联网且不在升级中）", esp_err_to_name(ota_rc));
+        } else {
+            msg = "已触发 4G 无线系统升级，进度请查看下方 OTA 卡片";
+        }
     }
     else if (strcmp(cmd, "reset") == 0) {
         app_set_reset_function();
@@ -1435,6 +1547,14 @@ static esp_err_t h_mcu_cmd(httpd_req_t *req)
         gsm_set_network_reset_function();
         gsm_set_tcp_cmd(1);
         msg = "已下发 4G PDP 重拨与平台重连";
+    }
+    else if (strcmp(cmd, "modem_sim1") == 0) {
+        gsm_request_sim_switch(ML353_SIM_SLOT_SIM1);
+        msg = "已下发切换到外置插卡 SIM1（USIM0），模组将重新选卡并注册网络";
+    }
+    else if (strcmp(cmd, "modem_sim2") == 0) {
+        gsm_request_sim_switch(ML353_SIM_SLOT_SIM2);
+        msg = "已下发切换到贴片卡 SIM2（USIM1），模组将重新选卡并注册网络";
     }
     else {
         ok = false;

@@ -8,15 +8,18 @@
 *        版本号   日期          作者     说明
 *        V1.0    2026-12-28   --       移植到 LWIP/port_scan：改用 ESP-IDF BSD socket(fcntl/select/SO_ERROR)，
 *                                     摄像机槽位上限由参考 10 修正为本机 6（防 app_get_camera_function 越界），
-*                                     内部采用 HAL_GetTick 计时，不再依赖外部 SysTick 调用 timer_function
+*                                     内部采用 esp_timer_get_time()/1000 计时，不再依赖外部 SysTick 调用 timer_function
 *        V1.1    2026-12-28   --       删除移植残留的无效标签行 sg_port_scan_t.ipc_time_reset:
 *                                     （结构体无该成员，导致 -Werror 编译失败）
 *********************************************************************************************************
 */
 #include "main.h"
+#include "esp_log.h"
 #include "port_scan.h"
 #include "lwip_state.h"
 #include "lwip/sockets.h"
+
+static const char *TAG = "port_scan";
 
 #define PORT_SCAN_DEBUG         0
 
@@ -39,18 +42,6 @@ typedef struct
 } port_scan_t;
 
 static port_scan_t sg_port_scan_t;
-
-/*
-*********************************************************************************************************
-*    函 数 名: port_scan_timer_function
-*    功能说明: 兼容保留接口（计时已内置到 port_scan_detection_function，基于 HAL_GetTick）
-*    形    参: 无
-*    返 回 值: 无
-*********************************************************************************************************
-*/
-void port_scan_timer_function(void)
-{
-}
 
 /*
 *********************************************************************************************************
@@ -79,9 +70,9 @@ void port_scan_detection_function(void)
     uint8_t ret;
 
     if (sg_port_scan_t.ipc_next == 0) {
-        if (!sg_port_scan_t.inited || (HAL_GetTick() - sg_port_scan_t.round_start_ms) >= PORT_SCAN_ROUND_MS) {
+        if (!sg_port_scan_t.inited || ((uint32_t)(esp_timer_get_time() / 1000) - sg_port_scan_t.round_start_ms) >= PORT_SCAN_ROUND_MS) {
             sg_port_scan_t.inited = 1;
-            sg_port_scan_t.round_start_ms = HAL_GetTick();
+            sg_port_scan_t.round_start_ms = (uint32_t)(esp_timer_get_time() / 1000);
             sg_port_scan_t.ipc_idx = 0;
             sg_port_scan_t.port_idx = 0;
             sg_port_scan_t.result = 0;
@@ -90,8 +81,8 @@ void port_scan_detection_function(void)
         return;
     }
 
-    if ((HAL_GetTick() - sg_port_scan_t.step_ms) < PORT_SCAN_STEP_MS) return;
-    sg_port_scan_t.step_ms = HAL_GetTick();
+    if (((uint32_t)(esp_timer_get_time() / 1000) - sg_port_scan_t.step_ms) < PORT_SCAN_STEP_MS) return;
+    sg_port_scan_t.step_ms = (uint32_t)(esp_timer_get_time() / 1000);
 
     /* 未配置 IP 的摄像机直接跳过 */
     if (app_get_camera_function(ip, sg_port_scan_t.ipc_idx) != 0) {
@@ -116,7 +107,7 @@ next_camera:
     if (sg_port_scan_t.ipc_idx >= LWIP_ETH_MAX_CAMERAS) {
         sg_port_scan_t.ipc_idx = 0;
         sg_port_scan_t.ipc_next = 0;
-        sg_port_scan_t.round_start_ms = HAL_GetTick();
+        sg_port_scan_t.round_start_ms = (uint32_t)(esp_timer_get_time() / 1000);
     }
 }
 
@@ -165,7 +156,7 @@ int8_t port_scan_start(uint8_t ip[4], int port)
     }
 
     if (PORT_SCAN_DEBUG) {
-        printf("port_scan %u.%u.%u.%u:%d -> %d\n", ip[0], ip[1], ip[2], ip[3], port, ret);
+        ESP_LOGI(TAG, "port_scan %u.%u.%u.%u:%d -> %d", ip[0], ip[1], ip[2], ip[3], port, ret);
     }
     close(g_sock);
     return ret;

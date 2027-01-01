@@ -7,6 +7,7 @@
 *    修改记录 :
 *        版本号   日期          作者     说明
 *        V1.0    2026-12-26   --       运行/告警日志记录与存储接口声明（映射至 /logs FATFS）
+*        V1.1    2026-12-31   --       路径改为原生 /logs/log/... 挂载点（移除 tasks/lfs 兼容映射）
 *********************************************************************************************************
 */
 #ifndef _LOG_H_
@@ -14,16 +15,16 @@
 
 
 /* 日志模块目录规划 */
-#define LOG_ROOT_DIR                "/log"
-#define LOG_CURRENT_DIR             "/log/current"
-#define LOG_PENDING_DIR             "/log/pending"
+#define LOG_ROOT_DIR                "/logs/log"
+#define LOG_CURRENT_DIR             "/logs/log/current"
+#define LOG_PENDING_DIR             "/logs/log/pending"
 
 /* 日志模块固定文件路径 */
 #define LOG_CATALOG_FILE_NAME       "catalog.idx"
-#define LOG_CURRENT_META_FILE       "/log/current/batch.meta"
-#define LOG_PENDING_META_FILE       "/log/pending/batch.meta"
-#define LOG_CURRENT_CATALOG_FILE    "/log/current/catalog.idx"
-#define LOG_PENDING_CATALOG_FILE    "/log/pending/catalog.idx"
+#define LOG_CURRENT_META_FILE       "/logs/log/current/batch.meta"
+#define LOG_PENDING_META_FILE       "/logs/log/pending/batch.meta"
+#define LOG_CURRENT_CATALOG_FILE    "/logs/log/current/catalog.idx"
+#define LOG_PENDING_CATALOG_FILE    "/logs/log/pending/catalog.idx"
 #define LOG_CURRENT_LOG_FILE_NAME   "device.txt"
 
 /* 日志模块容量与字符串长度限制 */

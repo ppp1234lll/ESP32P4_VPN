@@ -9,31 +9,27 @@
 *        V1.0    2026-11-21   zb/zh    参考工程初始版本
 *        V1.2    2026-12-26   --       移植 ESP32-P4：不再调用 vTaskStartScheduler（调度器已由 ESP-IDF 启动），
 *                                      任务栈单位改为字节，去掉 taskENTER_CRITICAL 内建任务；存储改用
-*                                      NVS(save.c) + lfs_compat 挂载 /logs FATFS（先于 log_init_function）
+*                                      NVS(save.c)；/logs FATFS 由 log_init_function 内部挂载
 *        V1.3   2026-12-26   --       头文件引用统一：汇总头改引 main.h、功能开关引 config.h（删除重复的
 *                                     app_biz.h/appconfig.h）
 *        V1.4    2026-12-28   --       参数加载完成后立即下发固定 IP/MAC（禁用 DHCP），保证本地 Web 启动时静态地址已生效
+*        V1.5    2026-12-31   --       在 configUSE_UVC=1 时创建 camera_photo 抓拍上传后台任务
+*        V1.6    2026-12-31   --       在 configUSE_CTRL_BOARD=1 时创建控制板串口通信任务
+*        V1.7    2026-12-31   --       删除 STM32 遗留空函数 PVD_Init（P4 掉电检测已由 bsp_key PWR GPIO23 负责）
+*        V1.8    2026-12-31   --       隧道任务创建条件由 configUSE_ECM_COMM 改为 configUSE_CAM_TUNNEL（默认 1，4G RNDIS raw 隧道）
+*        V1.9    2027-01-01   --       在 local_web_start() 前调用 update_init()，提前初始化 OTA 会话锁、进度快照与回滚标记确认
 *********************************************************************************************************
 */
 #include "main.h"
+#include "esp_log.h"
 #include "start.h"
+
+static const char *TAG = "start";
 
 ChipID_t g_chipid_t = {0};
 TaskHandle_t StartTask_Handler = NULL;
 
-static bool s_bsp_started = false;
-
-/*
-*********************************************************************************************************
-*    函 数 名: PVD_Init
-*    功能说明: 参考 STM32 掉电检测接口；ESP32-P4 由 bsp_key 的 PWR GPIO23 检测替代，此处空实现
-*********************************************************************************************************
-*/
-void PVD_Init(void)
-{
-}
-
-/*
+static bool s_bsp_started = false;/*
 *********************************************************************************************************
 *    函 数 名: start_bsp_init
 *    功能说明: 业务层基础初始化（各驱动在 app_main 中已初始化，本函数仅做幂等补充与默认 NVS 初始化）
@@ -186,7 +182,7 @@ static void start_task_main(void *pv)
 {
     (void)pv;
 
-    printf("[start] %lu ms: bsp/nvs begin\r\n", (unsigned long)HAL_GetTick());
+    ESP_LOGI(TAG, "[start] %lu ms: bsp/nvs begin", (unsigned long)(uint32_t)(esp_timer_get_time() / 1000));
     start_bsp_init();
     esp_err_t nvs_ret = nvs_flash_init();
     if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES || nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -197,21 +193,21 @@ static void start_task_main(void *pv)
 
     dtu_init_function();                /* 先建 RS485 队列，供 app/dtu 任务使用 */
     save_init_function();               /* NVS 参数区 nvs_cfg 初始化 */
-    (void)lfs_compat_mount();           /* FATFS 挂载 /logs，必须先于 log_init_function */
     com_recevie_function_init();        /* 协议组帧队列 */
     app_get_storage_param_function();   /* 读取全部持久化参数 */
     my_app_run_param_init();            /* 运行时参数派生初始化 */
     eth_apply_static_ip_function();     /* 固定 IP 模式：下发本机 IP/掩码/网关/DNS/MAC（先于本地 Web 启动） */
     wdt_feed();
 
-    printf("[start] %lu ms: log_init begin\r\n", (unsigned long)HAL_GetTick());
+    ESP_LOGI(TAG, "[start] %lu ms: log_init begin", (unsigned long)(uint32_t)(esp_timer_get_time() / 1000));
     log_init_function();                /* 日志批次初始化/一致性修复 */
     wdt_feed();
 
     send_task_init();                   /* 内部创建消息池、队列和 send_task */
 
+    update_init();                      /* 初始化 OTA 会话锁/进度快照（含可选回滚自检标记确认） */
     if (local_web_start() == ESP_OK) {
-        printf("[start] local web started on :80\r\n");
+        ESP_LOGI(TAG, "[start] local web started on :80");
     }
 
     xTaskCreate(alarm_task_entry, "alarm_task", 4096, NULL, 11, NULL);
@@ -220,12 +216,18 @@ static void start_task_main(void *pv)
     xTaskCreate(eth_task_entry, "eth_task", 8192, NULL, 13, NULL);
     xTaskCreate(gsm_task_entry, "gsm_task", 8192, NULL, 14, NULL);
     xTaskCreate(dtu_task_entry, "dtu_task", 4096, NULL, 7, NULL);
-#if (configUSE_ECM_COMM == 1)
+#if (configUSE_CAM_TUNNEL == 1)
     xTaskCreate(cam_tunnel_task, "cam_tunnel_task", 8192, NULL, 4, NULL);
+#endif
+#if (configUSE_UVC == 1)
+    camera_photo_task_create();     /* USB 摄像头抓拍存 SD 并上传平台任务（含箱门开沿监测） */
+#endif
+#if (configUSE_CTRL_BOARD == 1)
+    ctrl_board_task_create();       /* 控制板串口通信：0xE1 轮询参数、事件接收并触发上报 */
 #endif
 
     wdt_feed();
-    printf("[start] tasks created, free heap: %lu bytes\r\n", (unsigned long)esp_get_free_heap_size());
+    ESP_LOGI(TAG, "[start] tasks created, free heap: %lu bytes", (unsigned long)esp_get_free_heap_size());
     vTaskDelete(NULL); /* 删除启动任务自身，ESP-IDF 空闲任务会自动回收 TCB */
 }
 
@@ -241,4 +243,4 @@ void start_task_create(void)
     xTaskCreate(start_task_main, "start_task", START_STK_SIZE, NULL, START_TASK_PRIO, &StartTask_Handler);
 }
 
-/******************************************  (END OF FILE) **********************************************/
+/******************************************  (END OF FILE)  **********************************************/

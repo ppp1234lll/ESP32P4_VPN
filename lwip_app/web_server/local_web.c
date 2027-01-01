@@ -23,6 +23,8 @@
 *        V2.4    2026-12-29   --       治理 httpd 单线程被慢/半截连接长时间阻塞导致整站无响应：recv_wait_timeout
 *                                     10s->3s、send_wait_timeout 10s->5s，开启 TCP KeepAlive（30s/10s/3 次）
 *                                     自动回收异常断开残留的死会话 socket
+*        V2.5    2027-01-01   --       新增 4 条 OTA 路由（/api/ota、/api/ota/upload、/api/ota/url、/api/ota/cancel），
+*                                     LOCAL_WEB_MAX_URI 45 -> 52
 *    Copyright (C), 2026-2026, 蜂鸟 www.flybee.com
 *********************************************************************************************************
 */
@@ -35,7 +37,7 @@
 
 #define LOCAL_WEB_PORT          80
 #define LOCAL_WEB_STACK         12288       /* httpd 任务栈（字节）：覆盖 JSON 解析与 SNMP 临时副本 */
-#define LOCAL_WEB_MAX_URI       45          /* 静态 6 + REST API 28 + 全参数对齐 3 = 37 条，预留 8 条 */
+#define LOCAL_WEB_MAX_URI       52          /* 静态 6 + REST API 32 + 全参数对齐 3 = 41 条，预留 11 条 */
 
 static const char *const TAG = "local_web";
 static httpd_handle_t s_httpd = NULL;

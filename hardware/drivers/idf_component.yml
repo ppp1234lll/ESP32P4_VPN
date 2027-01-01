@@ -1,2 +1,5 @@
 dependencies:
   espressif/esp_modem: "^2.1.0"
+  espressif/iot_usbh_rndis: "0.5.3"
+  espressif/iot_usbh_cdc: "3.1.1"
+  espressif/iot_eth: "1.1.0"

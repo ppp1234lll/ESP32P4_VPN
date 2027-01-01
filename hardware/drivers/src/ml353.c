@@ -1,12 +1,13 @@
 /*
 *********************************************************************************************************
-*    模块名称: ML353 4G 模组 AT 与 Socket 驱动（espressif/esp_modem 官方组件版）
-*    功能说明: UART4，115200 8N1。DTE/DCE 由 esp_modem_new 创建，AT 文本指令经 esp_modem_command
-*              串行收发；开启 CONFIG_ESP_MODEM_URC_HANDLER 后在 URC 回调中处理 +MATREADY。
-*              ML353A AT 固件无 MIPOPEN 等 socket 指令集，TCP 业务改走 PPP：AT 阶段完成选卡/PDP 后
-*              调用 esp_modem_set_mode(DATA)（ATE0 -> AT+CGDCONT -> ATD*99#）把 UART4 切换为 lwIP
-*              PPPoS 数据通道（PPP netif 由 ESP_NETIF_DEFAULT_PPP 创建并交给 esp_modem），业务经标准
-*              lwIP socket 收发，link 编号语义与旧 ml353_mip_* 保持一致。
+*    模块名称: ML353 4G 模组 AT 与 USB RNDIS Socket 驱动（esp_modem AT + iot_usbh_rndis 数据面）
+*    功能说明: UART4，115200 8N1，常驻 AT 命令模式（DTE/DCE 由 esp_modem_new 创建，AT 文本指令经
+*              esp_modem_command 串行收发；URC 回调处理 +MATREADY）。TCP 业务走 USB RNDIS 网卡：
+*              ESP32-P4 USB-OTG1 全速口（内部 FS PHY，DM=GPIO26/DP=GPIO27，原理图 USBFS_N/USBFS_P）
+*              接官方 iot_usbh_rndis + iot_eth + esp_netif（DHCP Client，见 ml353_rndis.c），模组侧
+*              通过 AT+MDIALUPCFG="mode",0（不支持时回退 AT+QCFG="usbnet",3）切到 RNDIS 并硬重启生效，
+*              随后 AT+MDIALUP=1,1 发起 USB 网卡拨号；业务经标准 lwIP socket + SO_BINDTODEVICE 绑定
+*              RNDIS 网卡收发，link 编号语义与旧 ml353_mip_* 保持一致（不再使用 ATD*99# PPP）。
 *    修改记录 :
 *        版本号   日期          作者     说明
 *        V1.1    2026-12-21   --       改用 UART4，避免与控制板重复安装 UART2 导致启动失败
@@ -55,11 +56,11 @@
 *                                      应答收集缓冲由栈上 768B 改为静态 4096B，shell `at AT+CLAC` 可打印完整指令表
 *        V2.12   2026-12-29   --       改走 PPP 方案（实板确认 ML353A AT 固件无 MIP 指令集、支持 PPP）：移除
 *                                      MIP* AT socket 与 +MIPURC 字节流解析，改为 esp_modem DATA 模式 + lwIP
-*                                      PPPoS；新增 ml353_ppp_start/stop/is_data_mode/is_up/get_ip，
-*                                      ml353_mip_open/send/read/close 改用 lwIP socket；PPP 数据态下 at_exec_locked
+*                                      PPPoS；新增 ml353_rndis_connect/stop/is_data_mode/is_up/get_ip，
+*                                      ml353_tcp_open/send/read/close 改用 lwIP socket；PPP 数据态下 at_exec_locked
 *                                      拒绝 AT；+MATREADY/模组复位标记 PPP 离线，等待上层整轮重初始化
 *        V2.13   2026-12-29   --       PPP 数据态下 ml353_get_registration 返回缓存 CEREG（数据态 UART 不可发
-*                                      AT，供 OTA/日志上传/网络状态检查复用）；ml353_mip_open 解析与 connect 期间
+*                                      AT，供 OTA/日志上传/网络状态检查复用）；ml353_tcp_open 解析与 connect 期间
 *                                      不再持有 s_lock，避免连接等待阻塞其他链路 socket 收发；PPP 掉线退出时
 *                                      同步清空 s_info.ip；补回 V2.12 改写误删的 at_wait_ctx_t/at_trace/ml353_now_ms
 *        V2.14   2026-12-29   --       修复 AT 命令全超时（esp_modem_sync 通但 at_exec_locked 全 2s 超时）：
@@ -67,7 +68,7 @@
 *                                      重置 URC 行解析状态 urc_parser_reset()；OK/ERROR 行判定兼容首尾空白；
 *                                      at_exec_locked 超时时打印应答原文与已收字节数便于定位
 *        V2.15   2026-12-29   --       修复 PPP 在线后平台 TCP connect 20s 超时：板载以太网同时在线时 lwIP
-*                                      会按默认网卡选路，4G socket 的 SYN 被发往 eth 而非 PPP 网口；ml353_mip_open
+*                                      会按默认网卡选路，4G socket 的 SYN 被发往 eth 而非 PPP 网口；ml353_tcp_open
 *                                      创建 socket 后用 SO_BINDTODEVICE 绑定 PPP 网卡（esp_netif_get_netif_impl_name
 *                                      取网卡名，如 "pp0"），并打印绑定结果
 *        V2.16   2026-12-29   --       修复复位后模组偶发完全无 AT 应答（rsp_used=0）：ESP32 复位不会切断模组供电，
@@ -79,9 +80,28 @@
 *                                      才回 OK，耗时可能 >2s；新增 sim_ensure_cfun1_locked()，CFUN=1 使用
 *                                      ML353_CFUN_TIMEOUT_MS(8s)，且 CFUN=1 失败不再作为选卡失败；CPIN 轮询与
 *                                      驻留槽分支会自动补发 CFUN=1，避免模组停在 CFUN=5 永不驻网
+*        V2.18   2026-12-29   --       新增 ml353_rndis_get_ifname() 导出 PPP 网卡名，供 esp_http_client
+*                                      绑定 4G 输出网卡（替代上层手写 SO_BINDTODEVICE）
+*        V2.19   2026-12-30   --       数据面由 UART PPP 改为 USB RNDIS 网卡（USB FS GPIO26/27）：
+*                                      UART4 不再切入 DATA 模式、常驻 AT 命令态，CSQ/CEREG 在线可查；
+*                                      ml353_start 自动检查/切换模组 RNDIS 模式（需重启时自动断电重启并回读）；
+*                                      ml353_ppp_* 保留函数签名作为兼容封装映射到 RNDIS 网卡
+*        V2.20   2026-12-30   --       实板修正 ML353A RNDIS 拨号指令：模组要求三参数 AT+MDIALUP=1,1,0
+*                                      （第 3 参 conn_interface=0 USB，两参数 MDIALUP=1,1 回 unknown error），
+*                                      依次回退两参数 MDIALUP / MIPCALL / CGACT；拨号后主动重启 RNDIS 网卡
+*                                      DHCP 客户端立即发起 Discover，避免等待 lwIP 长退避
+*        V2.21   2026-12-30   --       实板调通：ml353_rndis_ensure_mode_locked 除 mode=0(RNDIS) 外强制确保
+*                                      workmode=1（网卡模式，模组桥接蜂窝 PDP IP 到 RNDIS DHCP；原 workmode=0
+*                                      路由模式下模组 DHCP 不应答）；拨号前先查 MDIALUP? 已连接则跳过重复拨号
+*        V2.22   2026-12-31   --       移除 PPP 兼容封装与 MIP 旧命名：删除 ml353_ppp_stop/is_data_mode/is_up/get_ip/get_ifname，
+*                                      ml353_ppp_start 更名 ml353_rndis_connect；ml353_mip_* 更名 ml353_tcp_*，
+*                                      ML353_MIP_* 更名 ML353_TCP_LINK_*；关闭全部链路接口改名为 ml353_tcp_close_all
+*        V2.23   2027-01-01   --       新增首选卡槽 s_sim_pref 与 ml353_set_sim_pref/ml353_get_sim_pref：Web 手动
+*                                      选择卡槽后，冷启动/复位/模组自重启选卡时直接按该槽切卡并驻留（不探测回退）
 *********************************************************************************************************
 */
 #include "ml353.h"
+#include "ml353_rndis.h"
 #include "esp_modem_api.h"
 #include "esp_modem_config.h"
 #include "esp_modem_c_api_types.h"
@@ -94,6 +114,7 @@
 #include "lwip/netdb.h"
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <limits.h>
@@ -106,7 +127,7 @@
 #error "ML353 PPP/AT driver requires CONFIG_ESP_MODEM_URC_HANDLER=y (see sdkconfig.defaults)"
 #endif
 
-#define ML353_PPP_WAIT_MS           15000      /* PPP 拨号并等待 IP 超时（默认） */
+#define ML353_RNDIS_WAIT_MS         15000      /* RNDIS USB 拨号并等待 DHCP IP 超时（默认） */
 #define ML353_SOCK_SEND_TIMEOUT_MS  3000       /* send 遇 EAGAIN 时的等待上限 */
 #define ML353_AT_LINE_MAX           512
 #define ML353_AT_RSP_MAX            4096       /* 应答收集缓冲（静态 BSS，不放栈）：需容纳 AT+CLAC 支持指令表 */
@@ -121,11 +142,9 @@
 
 static const char *TAG = "ml353";
 static esp_modem_dce_t *s_dce = NULL;
-static esp_netif_t *s_ppp_netif = NULL;         /* esp_modem DCE 绑定的 PPP netif（DATA 模式承载 lwIP PPPoS） */
-static bool s_ppp_evt_registered = false;       /* PPP IP 事件回调是否已注册 */
-static volatile bool s_ppp_mode = false;        /* 已切入 esp_modem DATA 模式：UART 为 PPP 数据态，禁止 AT */
-static volatile bool s_ppp_up = false;          /* PPP 已获取 IP 且未丢失 */
-static char s_ppp_ip[20] = {0};                 /* PPP 分配的本机 IP */
+/* esp_modem 2.1 的 DCE 构造函数要求传入非空 netif（仅构造 Netif 包装，本驱动永不调用 set_mode(DATA)，
+ * 该 netif 不承载流量；实际 4G 数据面为 ml353_rndis 的 USB RNDIS esp_netif） */
+static esp_netif_t *s_modem_netif = NULL;
 static SemaphoreHandle_t s_lock;
 static ml353_at_trace_cb_t s_trace_cb = NULL;
 static bool s_inited;
@@ -162,7 +181,7 @@ static ml353_info_t s_info = {
     .ber = 99,
     .cereg = 0,
     .mipcall = 0,
-    .sim_slot = ML353_SIM_SLOT,
+    .sim_slot = ML353_SIM_SLOT_SIM1,
     .pdp_ready = false,
     .generation = 1,
 };
@@ -174,9 +193,11 @@ typedef struct
     int fd;                         /* lwIP socket 句柄，未打开为 -1 */
 } ml353_link_state_t;
 
-static ml353_link_state_t s_links[ML353_MIP_MAX];
+static ml353_link_state_t s_links[ML353_TCP_LINK_MAX];
 /* 已自动确认的卡槽（-1 表示尚未选卡或模组已重启需重探）；受 s_lock 保护，URC 内清零 */
 static int s_confirmed_sim_slot = -1;
+/* 首选卡槽（-1=自动：SIM1 优先回退 SIM2，0=SIM1 插卡，1=SIM2 贴片卡）；Web 手动切换后由 gsm 下发 */
+static int s_sim_pref = -1;
 
 /* URC 行缓冲（仅由 esp_modem UART RX 任务中的 URC 回调访问，无并发锁） */
 static const uint8_t *s_urc_last_buf = NULL;
@@ -194,7 +215,7 @@ static void urc_parser_reset(void)
 /* 关闭 link 对应 socket 并清除打开/断链标记（调用方已持有 s_lock 或处于单线程初始化路径） */
 static void link_close_locked(int link)
 {
-    if (link < 0 || link >= ML353_MIP_MAX) {
+    if (link < 0 || link >= ML353_TCP_LINK_MAX) {
         return;
     }
     if (s_links[link].fd >= 0) {
@@ -205,10 +226,10 @@ static void link_close_locked(int link)
     s_links[link].disconn = false;
 }
 
-/* 断链：关闭 socket 并保留“已断开”标记供 ml353_sock_is_disconnected 感知 */
+/* 断链：关闭 socket 并保留“已断开”标记供 ml353_tcp_is_disconnected 感知 */
 static void link_break_locked(int link)
 {
-    if (link < 0 || link >= ML353_MIP_MAX) {
+    if (link < 0 || link >= ML353_TCP_LINK_MAX) {
         return;
     }
     if (s_links[link].fd >= 0) {
@@ -221,33 +242,12 @@ static void link_break_locked(int link)
 
 static void links_reset(void)
 {
-    for (int i = 0; i < ML353_MIP_MAX; ++i) {
+    for (int i = 0; i < ML353_TCP_LINK_MAX; ++i) {
         link_close_locked(i);
         s_links[i].disconn = true;
     }
     s_pdp_ready = false;
     s_info.pdp_ready = false;
-}
-
-/* PPP 获取/丢失 IP 事件：只维护驱动侧状态缓存（esp_modem Netif 已注册 GOT_IP/LOST_IP 处理） */
-static void ml353_ppp_event_cb(void *arg, esp_event_base_t base, int32_t id, void *data)
-{
-    (void)arg;
-    (void)base;
-    if (id == IP_EVENT_PPP_GOT_IP) {
-        ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
-        if (ev != NULL) {
-            snprintf(s_ppp_ip, sizeof(s_ppp_ip), IPSTR, IP2STR(&ev->ip_info.ip));
-            snprintf(s_info.ip, sizeof(s_info.ip), "%s", s_ppp_ip);
-            s_ppp_up = true;
-            ESP_LOGI(TAG, "PPP got IP %s", s_ppp_ip);
-        }
-    } else if (id == IP_EVENT_PPP_LOST_IP) {
-        s_ppp_up = false;
-        s_ppp_ip[0] = '\0';
-        s_info.ip[0] = '\0';
-        ESP_LOGW(TAG, "PPP lost IP");
-    }
 }
 
 /* esp_modem URC 回调：命令模式下在 UART RX 任务上下文按行检查主动上报（非阻塞）。
@@ -272,10 +272,8 @@ static esp_err_t ml353_urc_cb(uint8_t *data, size_t len)
             if (s_urc_line_n > 0) {
                 s_urc_line[s_urc_line_n] = '\0';
                 if (strncmp((const char *)s_urc_line, "+MATREADY", 9) == 0) {
-                    /* 模组自重启：链路与 PDP 失效；PPP 数据模式标记留给上层 ppp_stop 收尾 */
+                    /* 模组自重启：UART AT 与 RNDIS 链路均失效，等待 USB 重新枚举与上层重初始化 */
                     links_reset();
-                    s_ppp_up = false;
-                    s_ppp_ip[0] = '\0';
                     s_info.ip[0] = '\0';
                     s_confirmed_sim_slot = -1;
                     ++s_generation;
@@ -303,8 +301,6 @@ static void ml353_error_cb(esp_modem_terminal_error_t err)
     ESP_LOGW(TAG, "esp_modem terminal error: %d", (int)err);
     if (err == ESP_MODEM_TERMINAL_DEVICE_GONE) {
         links_reset();
-        s_ppp_up = false;
-        s_ppp_ip[0] = '\0';
         s_info.ip[0] = '\0';
         ++s_generation;
         s_info.generation = s_generation;
@@ -441,13 +437,6 @@ static esp_err_t at_exec_locked(const char *cmd, char *response, size_t size,
                                 bool require_ok, uint32_t timeout_ms)
 {
     if (s_dce == NULL) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (s_ppp_mode) {
-        /* PPP 数据态下 UART 被 PPP 帧占用，禁止插入 AT 文本指令（需先 ml353_ppp_stop） */
-        if (response != NULL && size > 0) {
-            response[0] = '\0';
-        }
         return ESP_ERR_INVALID_STATE;
     }
     if (response != NULL) {
@@ -625,7 +614,7 @@ esp_err_t ml353_init(void)
         (void)gpio_set_level(ML353_CTRL_GPIO, ML353_CTRL_ON_LEVEL);
         vTaskDelay(pdMS_TO_TICKS(ML353_POWER_STABLE_MS));
 
-        for (int i = 0; i < ML353_MIP_MAX; ++i) {
+        for (int i = 0; i < ML353_TCP_LINK_MAX; ++i) {
             s_links[i].fd = -1;
             s_links[i].open = false;
             s_links[i].disconn = false;
@@ -650,7 +639,8 @@ esp_err_t ml353_init(void)
     dte_cfg.uart_config.source_clk = ESP_MODEM_DEFAULT_UART_CLK;
 
     /* esp_modem 2.x 的 Netif 构造函数会无条件注册 IP_EVENT 到默认事件循环（C++ 异常，失败即 abort），
-     * 因此调用 esp_modem_new 前必须保证默认事件循环已存在；DATA 模式绑定 PPP netif（lwIP PPPoS）。 */
+     * 因此调用 esp_modem_new 前必须保证默认事件循环已存在。s_modem_netif 仅用于满足 DCE 构造参数，
+     * RNDIS 数据通道由 ml353_rndis.c 独立管理，本驱动绝不调用 esp_modem_set_mode(DATA)。 */
     ret = esp_netif_init();
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "esp_netif_init failed: %s", esp_err_to_name(ret));
@@ -661,31 +651,17 @@ esp_err_t ml353_init(void)
         ESP_LOGE(TAG, "esp_event_loop_create_default failed: %s", esp_err_to_name(ret));
         return ret;
     }
-    if (s_ppp_netif == NULL) {
+    if (s_modem_netif == NULL) {
         esp_netif_config_t ppp_cfg = ESP_NETIF_DEFAULT_PPP();
-        s_ppp_netif = esp_netif_new(&ppp_cfg);
-        if (s_ppp_netif == NULL) {
-            ESP_LOGE(TAG, "esp_netif_new PPP failed");
+        s_modem_netif = esp_netif_new(&ppp_cfg);
+        if (s_modem_netif == NULL) {
+            ESP_LOGE(TAG, "esp_netif_new for esp_modem failed");
             return ESP_ERR_NO_MEM;
         }
     }
-    if (!s_ppp_evt_registered) {
-        ret = esp_event_handler_register(IP_EVENT, IP_EVENT_PPP_GOT_IP, ml353_ppp_event_cb, NULL);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "register PPP GOT_IP handler failed: %s", esp_err_to_name(ret));
-            return ret;
-        }
-        ret = esp_event_handler_register(IP_EVENT, IP_EVENT_PPP_LOST_IP, ml353_ppp_event_cb, NULL);
-        if (ret != ESP_OK) {
-            ESP_LOGE(TAG, "register PPP LOST_IP handler failed: %s", esp_err_to_name(ret));
-            return ret;
-        }
-        s_ppp_evt_registered = true;
-    }
 
     esp_modem_dce_config_t dce_cfg = ESP_MODEM_DCE_DEFAULT_CONFIG(ML353_APN_DEFAULT);
-    /* PPP 数据通道：DCE 的 Netif 绑定 PPP netif，set_mode(DATA) 后由 Netif 接管 DTE 数据流 */
-    s_dce = esp_modem_new(&dte_cfg, &dce_cfg, s_ppp_netif);
+    s_dce = esp_modem_new(&dte_cfg, &dce_cfg, s_modem_netif);
     if (s_dce == NULL) {
         ESP_LOGE(TAG, "esp_modem_new failed");
         return ESP_FAIL;
@@ -699,10 +675,16 @@ esp_err_t ml353_init(void)
     }
     (void)esp_modem_set_error_cb(s_dce, ml353_error_cb);
 
+    /* USB RNDIS 网卡初始化（内部幂等）：失败不影响 UART AT 可用性，便于实板通过 shell 排查 */
+    esp_err_t rndis_ret = ml353_rndis_init();
+    if (rndis_ret != ESP_OK) {
+        ESP_LOGW(TAG, "ml353_rndis_init failed at boot: %s (will retry on dial)", esp_err_to_name(rndis_ret));
+    }
+
     urc_parser_reset();
     links_reset();
     s_inited = true;
-    ESP_LOGI(TAG, "esp_modem DTE/DCE ready on UART%d (GPIO%d/GPIO%d)",
+    ESP_LOGI(TAG, "esp_modem AT ready on UART%d (GPIO%d/GPIO%d); data plane: USB RNDIS (OTG1 FS GPIO26/27)",
              (int)ML353_UART_NUM, (int)ML353_TX_GPIO, (int)ML353_RX_GPIO);
     return ESP_OK;
 }
@@ -848,6 +830,205 @@ static int sim_auto_select_locked(void)
     return s_confirmed_sim_slot;
 }
 
+/* 解析 AT+MDIALUPCFG="mode" 查询应答：+MDIALUPCFG: "mode",<n>（0=RNDIS，1=ECM），成功解析返回 true */
+static bool rndis_parse_mdialup_mode(const char *rsp, int *mode_out)
+{
+    if (rsp == NULL || mode_out == NULL) {
+        return false;
+    }
+    const char *line = strstr(rsp, "+MDIALUPCFG:");
+    if (line == NULL) {
+        return false;
+    }
+    const char *colon = strchr(line, ':');
+    if (colon == NULL) {
+        return false;
+    }
+    const char *comma = strchr(colon + 1, ',');
+    if (comma == NULL) {
+        return false;
+    }
+    char *end = NULL;
+    long m = strtol(comma + 1, &end, 10);
+    if (end == comma + 1) {
+        return false;
+    }
+    *mode_out = (int)m;
+    return true;
+}
+
+/* 解析 AT+QCFG="usbnet" 查询应答：+QCFG: "usbnet",<n>（3=RNDIS，1=ECM） */
+static bool rndis_parse_qcfg_usbnet(const char *rsp, int *net_out)
+{
+    if (rsp == NULL || net_out == NULL) {
+        return false;
+    }
+    const char *p = strstr(rsp, "\"usbnet\"");
+    if (p == NULL) {
+        return false;
+    }
+    const char *comma = strchr(p, ',');
+    if (comma == NULL) {
+        return false;
+    }
+    char *end = NULL;
+    long v = strtol(comma + 1, &end, 10);
+    if (end == comma + 1) {
+        return false;
+    }
+    *net_out = (int)v;
+    return true;
+}
+
+/* 硬复位模组电源并等待 AT 就绪（切 USB 模式后必须重启模组才生效，沿用 V2.16 断电上电+PWRKEY 流程）。
+ * 调用时已持有 s_lock。返回 ESP_OK 表示模组重启后 AT 已恢复。 */
+static esp_err_t ml353_rndis_reboot_module_locked(void)
+{
+    (void)gpio_set_level(ML353_PWRKEY_GPIO, 0);
+    (void)gpio_set_level(ML353_CTRL_GPIO, !ML353_CTRL_ON_LEVEL);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    (void)gpio_set_level(ML353_CTRL_GPIO, ML353_CTRL_ON_LEVEL);
+    vTaskDelay(pdMS_TO_TICKS(ML353_POWER_STABLE_MS));
+    ESP_LOGI(TAG, "RNDIS mode switch: 4G_CTRL power cycle + PWRKEY pulse on GPIO%d", (int)ML353_PWRKEY_GPIO);
+    esp_err_t ret = gpio_set_level(ML353_PWRKEY_GPIO, 1);
+    if (ret == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(ML353_PWRKEY_MS));
+        ret = gpio_set_level(ML353_PWRKEY_GPIO, 0);
+    }
+    if (ret == ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        ret = wait_at_locked(30);
+    }
+    if (ret == ESP_OK) {
+        (void)esp_modem_set_echo(s_dce, false);
+        (void)at_exec_locked("AT+CMEE=2", NULL, 0, NULL, NULL, true, ML353_AT_TIMEOUT_MS);
+    }
+    s_confirmed_sim_slot = -1;      /* 模组已重启，卡槽确认状态作废，交由上层重新选卡 */
+    links_reset();
+    urc_parser_reset();
+    return ret;
+}
+
+/* 检查并确保模组 USB 网卡处于 RNDIS 模式（0=MDIALUPCFG / 3=QCFG usbnet）。
+ * 若模组当前不是 RNDIS，则写入 RNDIS 配置并断电重启模组、回读校验。
+ * 返回 1 = 已发生模式切换并重启且校验通过；0 = 原本已是 RNDIS 或未发生重启；
+ *      -1 = 配置/重启/回读失败（fail-open，上层仍继续 SIM 流程以保留 AT 诊断能力）。
+ * 调用时已持有 s_lock。 */
+static int ml353_rndis_ensure_mode_locked(void)
+{
+    char rsp[192];
+    int mode = -1;
+
+    /* 方案 A：OneMO USB 拨号配置 AT+MDIALUPCFG：
+     * - "mode"=0：USB 网卡协议为 RNDIS
+     * - "workmode"=1：网卡模式（模组直接把蜂窝 PDP IP 桥接给 RNDIS DHCP；ML353A 实测 workmode=0 路由模式下
+     *   模组仅回环组播帧、DHCP 服务不应答，平台无法连接；workmode=1 已实板验证 DHCP 拿蜂窝 IP 并连通平台 TCP）
+     */
+    int workmode = -1;
+    bool q_mode_ok = false, q_wm_ok = false;
+    esp_err_t ret = at_exec_locked("AT+MDIALUPCFG=\"mode\"", rsp, sizeof(rsp), NULL, NULL, true, ML353_AT_TIMEOUT_MS);
+    if (ret == ESP_OK) {
+        q_mode_ok = rndis_parse_mdialup_mode(rsp, &mode);
+    }
+    if (q_mode_ok) {
+        ret = at_exec_locked("AT+MDIALUPCFG=\"workmode\"", rsp, sizeof(rsp), NULL, NULL, true, ML353_AT_TIMEOUT_MS);
+        if (ret == ESP_OK) {
+            const char *p = strstr(rsp, "\"workmode\"");
+            const char *comma = (p != NULL) ? strchr(p, ',') : NULL;
+            if (comma != NULL) {
+                char *end = NULL;
+                long wm = strtol(comma + 1, &end, 10);
+                if (end != comma + 1) {
+                    workmode = (int)wm;
+                    q_wm_ok = true;
+                }
+            }
+        }
+    }
+    if (q_mode_ok && q_wm_ok) {
+        ESP_LOGI(TAG, "MDIALUPCFG query: mode=%d (0=RNDIS), workmode=%d (1=NIC mode)", mode, workmode);
+        if (mode == 0 && workmode == 1) {
+            return 0;               /* 已是 RNDIS 网卡模式，无需重启 */
+        }
+        if (mode != 0) {
+            ret = at_exec_locked("AT+MDIALUPCFG=\"mode\",0", rsp, sizeof(rsp), NULL, NULL, true, 5000);
+            if (ret != ESP_OK) {
+                ESP_LOGE(TAG, "set AT+MDIALUPCFG=\"mode\",0 failed: %s rsp=\"%s\"", esp_err_to_name(ret), rsp);
+                return -1;
+            }
+        }
+        if (workmode != 1) {
+            ret = at_exec_locked("AT+MDIALUPCFG=\"workmode\",1", rsp, sizeof(rsp), NULL, NULL, true, 5000);
+            if (ret != ESP_OK) {
+                ESP_LOGE(TAG, "set AT+MDIALUPCFG=\"workmode\",1 failed: %s rsp=\"%s\"", esp_err_to_name(ret), rsp);
+                return -1;
+            }
+        }
+        ESP_LOGI(TAG, "MDIALUPCFG set RNDIS(0) + workmode(1) OK, rebooting module to take effect ...");
+        if (ml353_rndis_reboot_module_locked() != ESP_OK) {
+            ESP_LOGE(TAG, "module reboot after RNDIS mode set timed out on AT");
+            return -1;
+        }
+        for (int i = 0; i < 15; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            int m_now = -1, wm_now = -1;
+            bool ok_m = (at_exec_locked("AT+MDIALUPCFG=\"mode\"", rsp, sizeof(rsp), NULL, NULL, true, ML353_AT_TIMEOUT_MS) == ESP_OK &&
+                         rndis_parse_mdialup_mode(rsp, &m_now));
+            bool ok_w = false;
+            if (ok_m && at_exec_locked("AT+MDIALUPCFG=\"workmode\"", rsp, sizeof(rsp), NULL, NULL, true, ML353_AT_TIMEOUT_MS) == ESP_OK) {
+                const char *p = strstr(rsp, "\"workmode\"");
+                const char *comma = (p != NULL) ? strchr(p, ',') : NULL;
+                if (comma != NULL) {
+                    char *end = NULL;
+                    long wm = strtol(comma + 1, &end, 10);
+                    if (end != comma + 1) {
+                        wm_now = (int)wm;
+                        ok_w = true;
+                    }
+                }
+            }
+            if (ok_m && ok_w && m_now == 0 && wm_now == 1) {
+                ESP_LOGI(TAG, "RNDIS mode verified after reboot (mode=0, workmode=1)");
+                return 1;
+            }
+        }
+        ESP_LOGE(TAG, "RNDIS mode/workmode verify failed after reboot (initial mode=%d, workmode=%d)", mode, workmode);
+        return -1;
+    }
+
+    /* 方案 B：AT+QCFG="usbnet"（3=RNDIS，1=ECM） */
+    mode = -1;
+    ret = at_exec_locked("AT+QCFG=\"usbnet\"", rsp, sizeof(rsp), NULL, NULL, true, ML353_AT_TIMEOUT_MS);
+    if (ret == ESP_OK && rndis_parse_qcfg_usbnet(rsp, &mode)) {
+        ESP_LOGI(TAG, "QCFG usbnet query: %d (3=RNDIS, 1=ECM)", mode);
+        if (mode == 3) {
+            return 0;
+        }
+        ret = at_exec_locked("AT+QCFG=\"usbnet\",3", rsp, sizeof(rsp), NULL, NULL, true, 5000);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "set AT+QCFG=\"usbnet\",3 failed: %s rsp=\"%s\"", esp_err_to_name(ret), rsp);
+            return -1;
+        }
+        if (ml353_rndis_reboot_module_locked() != ESP_OK) {
+            return -1;
+        }
+        for (int i = 0; i < 15; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            mode = -1;
+            if (at_exec_locked("AT+QCFG=\"usbnet\"", rsp, sizeof(rsp), NULL, NULL, true, ML353_AT_TIMEOUT_MS) == ESP_OK &&
+                rndis_parse_qcfg_usbnet(rsp, &mode) && mode == 3) {
+                ESP_LOGI(TAG, "QCFG usbnet RNDIS(3) verified after reboot");
+                return 1;
+            }
+        }
+        return -1;
+    }
+
+    ESP_LOGW(TAG, "Module rejected MDIALUPCFG/QCFG usbnet queries (%s); keep current USB mode and probe RNDIS IAD",
+             esp_err_to_name(ret));
+    return 0;
+}
+
 static esp_err_t start_or_reset(bool reset)
 {
     if (!s_inited || xSemaphoreTakeRecursive(s_lock, 0) != pdTRUE) {
@@ -882,6 +1063,13 @@ static esp_err_t start_or_reset(bool reset)
     }
     if (ret == ESP_OK) {
         (void)at_exec_locked("AT+CMEE=2", NULL, 0, NULL, NULL, true, ML353_AT_TIMEOUT_MS);
+        /* RNDIS 数据面：先确保模组 USB 处于 RNDIS 模式；若切模式触发重启，按冷启动重新选卡 */
+        int rndis_mode_rc = ml353_rndis_ensure_mode_locked();
+        if (rndis_mode_rc > 0) {
+            cold_start = true;
+        } else if (rndis_mode_rc < 0) {
+            ESP_LOGW(TAG, "RNDIS mode ensure failed, continue SIM bringup for diagnostics");
+        }
         if (!cold_start && s_confirmed_sim_slot >= 0) {
             /* 模组在线且卡槽已选定：驻留当前卡槽只查 AT+CPIN?，绝不重探或切回 SIM1；
              * CPIN 未 READY 不算选卡失败，交由 gsm 第 4 步 SIM_READY 继续轮询展示 */
@@ -889,6 +1077,19 @@ static esp_err_t start_or_reset(bool reset)
             (void)sim_ensure_cfun1_locked();
             (void)sim_wait_cpin_locked(s_confirmed_sim_slot, ML353_SIM_WAIT_READY_MS);
             ret = ESP_OK;
+        } else if (s_sim_pref >= 0) {
+            /* Web 手动指定了首选卡槽：冷启动/复位/模组自重启后直接切到该槽并驻留，不做 SIM1 探测/自动回退 */
+            ESP_LOGI(TAG, "Manual SIM preference slot %d (%s)", s_sim_pref,
+                     s_sim_pref == ML353_SIM_SLOT_SIM1 ? "SIM1 external USIM0" : "SIM2 onboard USIM1");
+            ret = sim_switch_slot_locked(s_sim_pref);
+            if (ret == ESP_OK) {
+                s_confirmed_sim_slot = s_sim_pref;
+                s_info.sim_slot = s_sim_pref;
+                (void)sim_wait_cpin_locked(s_sim_pref, ML353_SIM_WAIT_READY_MS);
+            } else {
+                ESP_LOGE(TAG, "select preferred SIM slot %d failed: %s", s_sim_pref, esp_err_to_name(ret));
+                ret = ESP_ERR_TIMEOUT;
+            }
         } else {
             ret = (sim_auto_select_locked() < 0) ? ESP_ERR_TIMEOUT : ESP_OK;
         }
@@ -917,17 +1118,13 @@ static esp_err_t start_or_reset(bool reset)
 
 esp_err_t ml353_start(void)
 {
-    if (s_ppp_mode) {
-        (void)ml353_ppp_stop();
-    }
+    (void)ml353_tcp_close_all();             /* 关闭残留 link socket（不切换 UART 模式） */
     return start_or_reset(false);
 }
 
 esp_err_t ml353_reset(void)
 {
-    if (s_ppp_mode) {
-        (void)ml353_ppp_stop();
-    }
+    (void)ml353_tcp_close_all();
     return start_or_reset(true);
 }
 
@@ -961,6 +1158,19 @@ int ml353_auto_select_sim(void)
 int ml353_get_sim_slot(void)
 {
     return s_info.sim_slot;
+}
+
+void ml353_set_sim_pref(int slot)
+{
+    if (slot != ML353_SIM_SLOT_SIM1 && slot != ML353_SIM_SLOT_SIM2) {
+        slot = -1;
+    }
+    s_sim_pref = slot;
+}
+
+int ml353_get_sim_pref(void)
+{
+    return s_sim_pref;
 }
 
 esp_err_t ml353_at(const char *cmd, char *response, size_t size, uint32_t timeout_ms)
@@ -1004,9 +1214,6 @@ esp_err_t ml353_get_signal(int *rssi, int *ber)
     if ((rssi == NULL && ber == NULL) || s_dce == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (s_ppp_mode) {
-        return ESP_ERR_INVALID_STATE;
-    }
     if (xSemaphoreTakeRecursive(s_lock, pdMS_TO_TICKS(ML353_AT_TIMEOUT_MS + 1000)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
@@ -1038,12 +1245,6 @@ esp_err_t ml353_get_registration(int *stat)
 {
     if (stat == NULL) {
         return ESP_ERR_INVALID_ARG;
-    }
-    if (s_ppp_mode) {
-        /* PPP 数据态 UART 已被 PPP 帧占用（at_exec_locked 拒绝 AT），返回最近一次 AT 查询缓存的 CEREG：
-         * 进入数据模式前 gsm 已完成注册检查，OTA/上传/网络状态检查在数据态下复用该缓存 */
-        *stat = (int)s_info.cereg;
-        return ESP_OK;
     }
     char buf[160];
     esp_err_t ret = ml353_at("AT+CEREG?", buf, sizeof(buf), ML353_AT_TIMEOUT_MS);
@@ -1194,110 +1395,109 @@ static int sock_wait_event(int fd, bool want_write, uint32_t timeout_ms)
     return select(fd + 1, &fds, NULL, NULL, &tv);
 }
 
-/* 进入 PPP 数据模式并等待获取 IP：esp_modem 通用模组流程为 ATE0 -> AT+CGDCONT -> ATD*99#(CONNECT) */
-esp_err_t ml353_ppp_start(uint32_t timeout_ms)
+/* RNDIS 数据通道就绪：UART 保持 AT 命令态，发送 USB 网卡拨号（AT+MDIALUP=1,1）并等待 RNDIS 网卡 DHCP 获取 IP。
+ * 原生 RNDIS 拨号入口：供 gsm/update/upload 直接调用。 */
+esp_err_t ml353_rndis_connect(uint32_t timeout_ms)
 {
     if (!s_inited || s_dce == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (s_ppp_mode && s_ppp_up) {
+    esp_err_t init_ret = ml353_rndis_init();
+    if (init_ret != ESP_OK) {
+        ESP_LOGW(TAG, "ml353_rndis_init failed: %s", esp_err_to_name(init_ret));
+        return init_ret;
+    }
+    if (ml353_rndis_is_up()) {
         return ESP_OK;
     }
     if (xSemaphoreTakeRecursive(s_lock, pdMS_TO_TICKS(5000)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
-    esp_err_t ret = ESP_OK;
-    if (!s_ppp_mode) {
-        s_ppp_up = false;
-        s_ppp_ip[0] = '\0';
-        ret = esp_modem_set_mode(s_dce, ESP_MODEM_MODE_DATA);
-        if (ret == ESP_OK) {
-            s_ppp_mode = true;
-            at_trace(++s_at_seq, "ATD*99#", "CONNECT (PPP data mode)", ML353_TRACE_OK);
-            ESP_LOGI(TAG, "PPP data mode entered, waiting for IP ...");
-        } else {
-            at_trace(++s_at_seq, "ATD*99#", "enter data mode failed", ML353_TRACE_FAIL);
-            ESP_LOGW(TAG, "enter PPP data mode failed: %s", esp_err_to_name(ret));
+    char rsp[256];
+    /* 已拨号（+MDIALUP: 1,1,...）时跳过重复拨号，避免模组对已激活连接返回 +CME ERROR: unknown error */
+    rsp[0] = '\0';
+    esp_err_t ret = ESP_FAIL;
+    if (at_exec_locked("AT+MDIALUP?", rsp, sizeof(rsp), NULL, NULL, true, ML353_AT_TIMEOUT_MS) == ESP_OK &&
+        (strstr(rsp, "+MDIALUP: 1,1,") != NULL || strstr(rsp, "+MDIALUP: 1, 1,") != NULL)) {
+        ESP_LOGI(TAG, "RNDIS MDIALUP already connected, skip redial");
+        ret = ESP_OK;
+    }
+    /* ML353A 实测需要三参数：cid(1), connect(1), conn_interface(0=USB)；两参数返回 unknown error */
+    if (ret != ESP_OK) {
+        rsp[0] = '\0';
+        ret = at_exec_locked("AT+MDIALUP=1,1,0", rsp, sizeof(rsp), NULL, NULL, true, 8000);
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "AT+MDIALUP=1,1,0 failed (%s, rsp=\"%s\"), try 2-arg MDIALUP", esp_err_to_name(ret), rsp);
+        rsp[0] = '\0';
+        ret = at_exec_locked("AT+MDIALUP=1,1", rsp, sizeof(rsp), NULL, NULL, true, 8000);
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "AT+MDIALUP 2-arg failed (%s, rsp=\"%s\"), try MIPCALL=1,1", esp_err_to_name(ret), rsp);
+        rsp[0] = '\0';
+        ret = at_exec_locked("AT+MIPCALL=1,1", rsp, sizeof(rsp), NULL, NULL, true, 8000);
+    }
+    if (ret == ESP_OK) {
+        ESP_LOGI(TAG, "RNDIS dial OK");
+        if (!s_pdp_ready) {
+            (void)ml353_pdp_activate(10000);    /* 内部查 AT+CGACT?，已激活则只读回 IP 缓存 */
         }
+    } else {
+        ESP_LOGW(TAG, "RNDIS dial cmds failed (last %s, rsp=\"%s\"), fallback PDP activate (CGACT)",
+                 esp_err_to_name(ret), rsp);
+        ml353_pdp_invalidate();
+        (void)ml353_pdp_activate(10000);
+    }
+    /* 诊断查询 USB 拨号状态（模组不支持时只记录 trace，不阻断后续等 IP） */
+    rsp[0] = '\0';
+    if (at_exec_locked("AT+MDIALUP?", rsp, sizeof(rsp), NULL, NULL, true, ML353_AT_TIMEOUT_MS) == ESP_OK &&
+        strstr(rsp, "+MDIALUP:") != NULL) {
+        ESP_LOGI(TAG, "MDIALUP status: %s", rsp);
     }
     xSemaphoreGiveRecursive(s_lock);
-    if (ret != ESP_OK) {
-        return ESP_FAIL;
-    }
 
-    uint32_t t0 = ml353_now_ms();
-    while (!s_ppp_up) {
-        if ((ml353_now_ms() - t0) >= timeout_ms) {
-            ESP_LOGW(TAG, "PPP wait IP timeout (%lu ms)", (unsigned long)timeout_ms);
-            return ESP_ERR_TIMEOUT;
-        }
-        vTaskDelay(pdMS_TO_TICKS(50));
+    /* 拨号已发起/建立，立即重启网卡 DHCP 客户端发起 Discover（避开 lwIP DHCP 退避或 LOST_IP 等待） */
+    (void)ml353_rndis_kick_dhcp();
+
+    if (ml353_rndis_wait_ip(timeout_ms) != ESP_OK) {
+        ESP_LOGW(TAG, "RNDIS wait IP timeout (%lu ms)", (unsigned long)timeout_ms);
+        return ESP_ERR_TIMEOUT;
     }
-    ESP_LOGI(TAG, "PPP online, IP=%s", s_ppp_ip);
+    ESP_LOGI(TAG, "RNDIS online, netif IP=%s if=%s", ml353_rndis_get_ip(), ml353_rndis_get_ifname());
     return ESP_OK;
 }
 
-esp_err_t ml353_ppp_stop(void)
+esp_err_t ml353_tcp_close_all(void)
 {
     if (!s_inited || s_dce == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (!s_ppp_mode) {
-        return ESP_OK;
-    }
     if (xSemaphoreTakeRecursive(s_lock, pdMS_TO_TICKS(5000)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
     }
-    for (int i = 0; i < ML353_MIP_MAX; ++i) {
+    /* RNDIS 模式下 UART 始终处于 AT 命令态：仅关闭本地 link socket，不发 +++、不断开 USB 拨号 */
+    for (int i = 0; i < ML353_TCP_LINK_MAX; ++i) {
         link_close_locked(i);
     }
-    esp_err_t ret = esp_modem_set_mode(s_dce, ESP_MODEM_MODE_COMMAND);
-    s_ppp_mode = false;
-    s_ppp_up = false;
-    s_ppp_ip[0] = '\0';
-    s_info.ip[0] = '\0';
-    at_trace(++s_at_seq, "+++", "PPP exit to command mode", ret == ESP_OK ? ML353_TRACE_OK : ML353_TRACE_FAIL);
     xSemaphoreGiveRecursive(s_lock);
-    ESP_LOGI(TAG, "PPP data mode exit: %s", esp_err_to_name(ret));
-    return ret;
+    return ESP_OK;
 }
 
-bool ml353_ppp_is_data_mode(void)
+esp_err_t ml353_tcp_open(uint8_t link, const char *host, uint16_t port, uint32_t timeout_ms)
 {
-    return s_ppp_mode;
-}
-
-bool ml353_ppp_is_up(void)
-{
-    return s_ppp_mode && s_ppp_up;
-}
-
-const char *ml353_ppp_get_ip(void)
-{
-    return (s_ppp_ip[0] != '\0') ? s_ppp_ip : "--";
-}
-
-esp_err_t ml353_mip_open(uint8_t link, const char *host, uint16_t port, uint32_t timeout_ms)
-{
-    if (link >= ML353_MIP_MAX || host == NULL || host[0] == '\0' || port == 0) {
+    if (link >= ML353_TCP_LINK_MAX || host == NULL || host[0] == '\0' || port == 0) {
         return ESP_ERR_INVALID_ARG;
     }
     if (!s_inited) {
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* 平台链路（link 0）由 gsm 任务单线程重连：若 PPP 数据态但未在线（拨号失败/链路丢失）先退回命令模式再重拨 */
-    if (link == ML353_MIP_PLATFORM && ml353_ppp_is_data_mode() && !ml353_ppp_is_up()) {
-        ESP_LOGW(TAG, "PPP not up while platform link reconnects, redial");
-        (void)ml353_ppp_stop();
-    }
-
-    /* PPP 未就绪时先拨号并等 IP（ML353A AT 固件无 MIPOPEN，TCP 只能经 PPP 网口） */
-    uint32_t ppp_timeout = (timeout_ms > ML353_PPP_WAIT_MS) ? timeout_ms : ML353_PPP_WAIT_MS;
-    esp_err_t ppp_ret = ml353_ppp_start(ppp_timeout);
-    if (ppp_ret != ESP_OK) {
-        ESP_LOGW(TAG, "TCP link %u open: PPP not ready (%s)", (unsigned)link, esp_err_to_name(ppp_ret));
-        return ppp_ret;
+    /* RNDIS 未获取 IP 时先发起 USB 拨号并等 RNDIS DHCP IP（模组无 MIPOPEN，TCP 走 USB RNDIS 虚拟网卡） */
+    uint32_t rndis_timeout = (timeout_ms > ML353_RNDIS_WAIT_MS) ? timeout_ms : ML353_RNDIS_WAIT_MS;
+    esp_err_t rndis_ret = ml353_rndis_connect(rndis_timeout);
+    if (rndis_ret != ESP_OK) {
+        ESP_LOGW(TAG, "TCP link %u open: RNDIS not ready (%s)", (unsigned)link, esp_err_to_name(rndis_ret));
+        return rndis_ret;
     }
 
     /* 先关闭同名旧链路（短暂持锁） */
@@ -1332,22 +1532,20 @@ esp_err_t ml353_mip_open(uint8_t link, const char *host, uint16_t port, uint32_t
         (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
 
-    /* 4G 业务必须走 PPP 网口：板载以太网同时在线时 lwIP 新建连接可能选到默认网卡 eth，
-     * 这里用 SO_BINDTODEVICE 显式绑定到 esp_modem 绑定的 PPP netif（名字形如 "pp0"） */
-    if (s_ppp_netif != NULL) {
-        char if_name[NETIF_NAMESIZE] = {0};
-        if (esp_netif_get_netif_impl_name(s_ppp_netif, if_name) == ESP_OK && if_name[0] != '\0') {
-            struct ifreq ifr;
-            memset(&ifr, 0, sizeof(ifr));
-            strncpy(ifr.ifr_name, if_name, sizeof(ifr.ifr_name) - 1);
-            if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &ifr, sizeof(ifr)) != 0) {
-                ESP_LOGW(TAG, "TCP link %u bind to netif %s failed (errno=%d)", (unsigned)link, if_name, errno);
-            } else {
-                ESP_LOGI(TAG, "TCP link %u socket bound to PPP netif %s", (unsigned)link, if_name);
-            }
+    /* 4G 业务必须走 RNDIS 网卡：板载以太网同时在线时 lwIP 新建连接可能选到默认网卡 eth，
+     * 这里用 SO_BINDTODEVICE 显式绑定到 USB RNDIS 的 lwIP 网卡名（形如 "en2"） */
+    const char *rndis_ifname = ml353_rndis_get_ifname();
+    if (rndis_ifname != NULL && rndis_ifname[0] != '\0') {
+        struct ifreq ifr;
+        memset(&ifr, 0, sizeof(ifr));
+        strncpy(ifr.ifr_name, rndis_ifname, sizeof(ifr.ifr_name) - 1);
+        if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &ifr, sizeof(ifr)) != 0) {
+            ESP_LOGW(TAG, "TCP link %u bind to RNDIS netif %s failed (errno=%d)", (unsigned)link, rndis_ifname, errno);
         } else {
-            ESP_LOGW(TAG, "TCP link %u get PPP netif name failed, use default route", (unsigned)link);
+            ESP_LOGI(TAG, "TCP link %u socket bound to RNDIS netif %s", (unsigned)link, rndis_ifname);
         }
+    } else {
+        ESP_LOGW(TAG, "TCP link %u get RNDIS netif name failed, use default route", (unsigned)link);
     }
 
     esp_err_t ret = ESP_OK;
@@ -1392,9 +1590,9 @@ esp_err_t ml353_mip_open(uint8_t link, const char *host, uint16_t port, uint32_t
     return ret;
 }
 
-esp_err_t ml353_mip_send(uint8_t link, const uint8_t *data, size_t len)
+esp_err_t ml353_tcp_send(uint8_t link, const uint8_t *data, size_t len)
 {
-    if (link >= ML353_MIP_MAX || (!data && len > 0)) {
+    if (link >= ML353_TCP_LINK_MAX || (!data && len > 0)) {
         return ESP_ERR_INVALID_ARG;
     }
     if (len == 0) {
@@ -1438,9 +1636,9 @@ esp_err_t ml353_mip_send(uint8_t link, const uint8_t *data, size_t len)
     return ret;
 }
 
-int ml353_mip_close(uint8_t link)
+int ml353_tcp_close(uint8_t link)
 {
-    if (link >= ML353_MIP_MAX || !s_inited) {
+    if (link >= ML353_TCP_LINK_MAX || !s_inited) {
         return -1;
     }
     if (xSemaphoreTakeRecursive(s_lock, pdMS_TO_TICKS(3000)) != pdTRUE) {
@@ -1451,9 +1649,9 @@ int ml353_mip_close(uint8_t link)
     return 0;
 }
 
-int ml353_sock_read(uint8_t link, uint8_t *buf, size_t max_len, uint32_t timeout_ms)
+int ml353_tcp_read(uint8_t link, uint8_t *buf, size_t max_len, uint32_t timeout_ms)
 {
-    if (link >= ML353_MIP_MAX || buf == NULL || max_len == 0) {
+    if (link >= ML353_TCP_LINK_MAX || buf == NULL || max_len == 0) {
         return -1;
     }
     if (!s_inited) {
@@ -1468,8 +1666,8 @@ int ml353_sock_read(uint8_t link, uint8_t *buf, size_t max_len, uint32_t timeout
         xSemaphoreGiveRecursive(s_lock);
         return 0;
     }
-    if (!s_ppp_up) {
-        /* PPP 已掉线：标记断链让上层 ml353_sock_is_disconnected 感知并重建 */
+    if (!ml353_rndis_is_up()) {
+        /* RNDIS 已掉线（丢 IP）：标记断链让上层 ml353_tcp_is_disconnected 感知并重建 */
         link_break_locked(link);
         xSemaphoreGiveRecursive(s_lock);
         return 0;
@@ -1490,12 +1688,12 @@ int ml353_sock_read(uint8_t link, uint8_t *buf, size_t max_len, uint32_t timeout
     return ret;
 }
 
-int ml353_sock_is_disconnected(uint8_t link)
+int ml353_tcp_is_disconnected(uint8_t link)
 {
-    if (link >= ML353_MIP_MAX) {
+    if (link >= ML353_TCP_LINK_MAX) {
         return 1;
     }
-    if (s_links[link].open && !s_links[link].disconn && s_ppp_up) {
+    if (s_links[link].open && !s_links[link].disconn && ml353_rndis_is_up()) {
         return 0;
     }
     return 1;
@@ -1522,6 +1720,11 @@ void ml353_get_info(ml353_info_t *info)
     } else {
         *info = s_info;
     }
+    /* Web 流程页展示的 ip 优先显示当前实际数据面 RNDIS 网卡 IP */
+    if (ml353_rndis_is_up()) {
+        snprintf(info->ip, sizeof(info->ip), "%s", ml353_rndis_get_ip());
+    }
+    info->at_seq = s_at_seq;
 }
 
 /* ***************************** 自检任务 ***************************** */

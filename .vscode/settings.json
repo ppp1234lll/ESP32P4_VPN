@@ -22,17 +22,17 @@
   "idf.openOcdConfigs": [
     "board/esp32p4-builtin.cfg"
   ],
-  "idf.port": "COM14",
-  "idf.currentSetup": "D:\\esp\\v6.1.1\\esp-idf",
+  "idf.port": "COM22",
+  "idf.currentSetup": "C:\\esp\\v6.1.1\\esp-idf",
   "idf.customExtraVars": {
     "IDF_TARGET": "esp32p4",
     "PYTHONUTF8": "1"
   },
-  "clangd.path": "D:\\Espressif\\tools\\esp-clangd\\esp-21.1.3_20260408\\esp-clangd\\bin\\clangd.exe",
+  "clangd.path": "C:\\Espressif\\tools\\esp-clangd\\esp-21.1.3_20260408\\esp-clangd\\bin\\clangd.exe",
   "clangd.arguments": [
     "--background-index",
     "--query-driver=**",
-    "--compile-commands-dir=e:\\debug\\esp32_demo\\build"
+    "--compile-commands-dir=F:\\debug_2026\\ESP32P4_VPN_2\\Demo\\build"
   ],
   "idf.flashType": "UART"
 }

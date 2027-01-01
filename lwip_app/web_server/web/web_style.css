@@ -195,12 +195,16 @@ input[readonly] { background: #f1f5f9 !important; color: #475569; cursor: defaul
 .mc-switch.on .mc-knob { transform: translateX(22px); }
 .mc-switch-txt { font-size: 13px; color: var(--muted); font-weight: 600; }
 
-.switch-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 14px; }
+.switch-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
 .switch-card {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  display: flex; flex-direction: column; gap: 10px;
   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
   padding: 16px 18px; box-shadow: var(--shadow);
 }
+.switch-card.relay-on { border-color: var(--primary); }
+.relay-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.relay-actions { display: flex; gap: 8px; }
+.relay-actions .btn { flex: 1; }
 .switch-title { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
 
 /* 电量与只读表格 */

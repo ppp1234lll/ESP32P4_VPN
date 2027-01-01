@@ -11,10 +11,13 @@
 *********************************************************************************************************
 */
 #include "bsp_rs485.h"
+#include "esp_log.h"
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <string.h>
+
+static const char *TAG = "bsp_rs485";
 
 #define RS485_TEST_TX_PERIOD    (1000)  /* 测试发送周期 ms */
 
@@ -169,7 +172,7 @@ static void rs485_test_task(void *arg)
         len = rs485_read(rx, sizeof(rx), 100);
         if (len > 0)
         {
-            printf("RS485 rx %d bytes\r\n", len);
+            ESP_LOGI(TAG, "RS485 rx %d bytes", len);
         }
         vTaskDelay(pdMS_TO_TICKS(RS485_TEST_TX_PERIOD));
     }

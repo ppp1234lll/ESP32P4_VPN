@@ -94,7 +94,7 @@ void tcp_client_close(void)
 */
 void tcp_client_request_reconnect(uint32_t delay_ms)
 {
-    s_next_connect_ms = HAL_GetTick() + delay_ms;
+    s_next_connect_ms = (uint32_t)(esp_timer_get_time() / 1000) + delay_ms;
 }
 
 /*
@@ -172,14 +172,14 @@ static void tcp_client_try_start_connect(struct remote_ip *remote)
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) {
-        s_next_connect_ms = HAL_GetTick() + TCP_CLIENT_RETRY_INTERVAL_MS;
+        s_next_connect_ms = (uint32_t)(esp_timer_get_time() / 1000) + TCP_CLIENT_RETRY_INTERVAL_MS;
         return;
     }
 
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         freeaddrinfo(res);
-        s_next_connect_ms = HAL_GetTick() + TCP_CLIENT_RETRY_INTERVAL_MS;
+        s_next_connect_ms = (uint32_t)(esp_timer_get_time() / 1000) + TCP_CLIENT_RETRY_INTERVAL_MS;
         return;
     }
 
@@ -208,7 +208,7 @@ static void tcp_client_try_start_connect(struct remote_ip *remote)
         tcp_client_ensure_mutex();
         if (s_sock_mutex && xSemaphoreTake(s_sock_mutex, pdMS_TO_TICKS(500)) == pdTRUE) {
             s_conn_sock = fd;
-            s_conn_begin_ms = HAL_GetTick();
+            s_conn_begin_ms = (uint32_t)(esp_timer_get_time() / 1000);
             s_tcp_status = LWIP_TCP_INIT_CONNECT;
             xSemaphoreGive(s_sock_mutex);
             return;
@@ -216,7 +216,7 @@ static void tcp_client_try_start_connect(struct remote_ip *remote)
     }
 
     close(fd);
-    s_next_connect_ms = HAL_GetTick() + TCP_CLIENT_RETRY_INTERVAL_MS;
+    s_next_connect_ms = (uint32_t)(esp_timer_get_time() / 1000) + TCP_CLIENT_RETRY_INTERVAL_MS;
 }
 
 /*
@@ -237,7 +237,7 @@ static void tcp_client_poll_connecting(void)
     FD_SET(fd, &wfds);
     int sel = select(fd + 1, NULL, &wfds, NULL, &tv);
     bool done = (sel > 0 && FD_ISSET(fd, &wfds));
-    bool timeout = ((HAL_GetTick() - s_conn_begin_ms) >= TCP_CLIENT_CONNECT_TIMEOUT_MS);
+    bool timeout = (((uint32_t)(esp_timer_get_time() / 1000) - s_conn_begin_ms) >= TCP_CLIENT_CONNECT_TIMEOUT_MS);
 
     if (!done && !timeout) return;
 
@@ -269,7 +269,7 @@ static void tcp_client_poll_connecting(void)
         if (s_plat_sock < 0) s_tcp_status = LWIP_TCP_NO_CONNECT;
         xSemaphoreGive(s_sock_mutex);
     }
-    s_next_connect_ms = HAL_GetTick() + TCP_CLIENT_RETRY_INTERVAL_MS;
+    s_next_connect_ms = (uint32_t)(esp_timer_get_time() / 1000) + TCP_CLIENT_RETRY_INTERVAL_MS;
 }
 
 /*
@@ -307,10 +307,10 @@ void tcp_client_poll(uint8_t enable)
             com_rx_feed(COM_CH_TCP, rbuf, (uint16_t)n);
         } else if (n == 0) {
             tcp_client_close();
-            s_next_connect_ms = HAL_GetTick() + TCP_CLIENT_RETRY_INTERVAL_MS;
+            s_next_connect_ms = (uint32_t)(esp_timer_get_time() / 1000) + TCP_CLIENT_RETRY_INTERVAL_MS;
         } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             tcp_client_close();
-            s_next_connect_ms = HAL_GetTick() + TCP_CLIENT_RETRY_INTERVAL_MS;
+            s_next_connect_ms = (uint32_t)(esp_timer_get_time() / 1000) + TCP_CLIENT_RETRY_INTERVAL_MS;
         }
         return;
     }
@@ -320,7 +320,7 @@ void tcp_client_poll(uint8_t enable)
         return;
     }
 
-    if ((int32_t)(HAL_GetTick() - s_next_connect_ms) >= 0) {
+    if ((int32_t)((uint32_t)(esp_timer_get_time() / 1000) - s_next_connect_ms) >= 0) {
         struct remote_ip *remote = (struct remote_ip *)app_get_remote_network_function();
         tcp_client_try_start_connect(remote);
     }
@@ -337,7 +337,7 @@ void tcp_client_poll(uint8_t enable)
 void tcp_set_send_buff(uint8_t *data, uint16_t len)
 {
     uint32_t off = 0;
-    uint32_t begin = HAL_GetTick();
+    uint32_t begin = (uint32_t)(esp_timer_get_time() / 1000);
     bool ok = true;
 
     if (data == NULL || len == 0) {
@@ -365,7 +365,7 @@ void tcp_set_send_buff(uint8_t *data, uint16_t len)
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if ((HAL_GetTick() - begin) > 5000U) { ok = false; break; }
+            if (((uint32_t)(esp_timer_get_time() / 1000) - begin) > 5000U) { ok = false; break; }
             fd_set wfds;
             struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
             FD_ZERO(&wfds);
@@ -379,7 +379,7 @@ void tcp_set_send_buff(uint8_t *data, uint16_t len)
 
     if (!ok) {
         tcp_client_close_locked();
-        s_next_connect_ms = HAL_GetTick() + TCP_CLIENT_RETRY_INTERVAL_MS;
+        s_next_connect_ms = (uint32_t)(esp_timer_get_time() / 1000) + TCP_CLIENT_RETRY_INTERVAL_MS;
     }
     xSemaphoreGive(s_sock_mutex);
 

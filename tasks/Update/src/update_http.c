@@ -1,452 +1,160 @@
 /*
 *********************************************************************************************************
-*    函 数 名: 移植 HTTP OTA 传输实现并适配 lwIP v6 
-*    功能说明: update_http.c
-*    形    参: V1.0
-*    返 回 值: 移植 HTTP OTA 传输实现并适配 lwIP v6 与 ML353 MIP 通道
+*    函 数 名: HTTP OTA 升级业务与请求实现
+*    功能说明: update_http.c（基于 ESP-IDF 内置 esp_http_client / http_client 组件）
+*    形    参: V2.1
+*    返 回 值: info.txt 版本探测、crc.bin HEAD 长度查询、Range 单块下载重试、标准 Demo.bin URL 流式下载
 *    修改记录 :
-*        版本号   日期          作者     说明
 *        V1.0    2026-12-26   --       移植 HTTP OTA 传输实现并适配 lwIP v6 与 ML353 MIP 通道
-*        V1.1   2026-12-26   --       头文件引用统一：汇总头改引 main.h、功能开关引 config.h（删除重复的
-*                                     app_biz.h/appconfig.h）
+*        V1.1    2026-12-26   --       头文件引用统一：汇总头改引 main.h、功能开关引 config.h
+*        V2.0    2026-12-29   --       手写 HTTP 组包/响应解析与 BSD socket 全部替换为
+*                                      esp_http_client + http_client 封装
+*        V2.1    2027-01-01   --       修复重试缺陷：单块下载函数不再清零 section_current，CRC/网络错误可从失败块
+*                                     原偏移续传；版本号兼容纯 SOFT_NO_STR 或 HARD_NO_STR-SOFT_NO_STR；
+*                                     新增 http_update_url_bin_download 直接流式拉取标准 Demo.bin（HTTP 200）
+*        V2.2    2027-01-01   --       http_update_chack_version 新增 http_update_normalize_info_json 原地预处理：
+*                                     兼容线上服务器单片机 info.txt 使用分号 ';' 分隔字段及末尾 '";}' 的非标准
+*                                     JSON 格式（如 {"version":"...";"url":"...";}），标准逗号格式同样支持
 *********************************************************************************************************
 */
 #include "update_http.h"
+#include "update.h"
 #include "main.h"
-#include "stdbool.h"
+#include "http_client.h"
+#include "cJSON.h"
+#include "esp_log.h"
+#include "bsp_wdt.h"
+
+static const char *TAG_UPDATE_HTTP = "update_http";
 
 /* 全局 HTTP 升级参数结构体，保存升级过程中所有状态信息 */
 struct IAPStruct sg_http_update_param = {0};
-static unsigned char s_http_static_buf[2048 + 16];
+
+/* 响应体缓冲（esp_http_client 已完成 HTTP 头解析，此处仅存 Body） */
+#define UPDATE_HTTP_BODY_MAX        (8 * 1024)
+static unsigned char s_http_body[UPDATE_HTTP_BODY_MAX + 1];
+static unsigned int s_http_body_len = 0;
 
 /*
 *********************************************************************************************************
-*    函 数 名: http_update_save_response
-*    功能说明: 将接收到的 HTTP 响应数据追加保存到缓冲区
-*    形    参: src_data      接收到的数据指针
-*              src_data_size 数据长度
-*    返 回 值:  0  成功
-*              -1  缓冲区溢出(超过2KB)
-*    备    注: 首次调用时自动分配 2KB 缓冲区，末尾自动补 '\0'
+*    函 数 名: http_update_resp_on_data
+*    功能说明: 响应体流式接收回调，追加到 s_http_body
+*    形    参: ctx  未使用
+*              data 响应体分片
+*              len  分片长度
+*    返 回 值: 0 成功，-1 缓冲溢出
 *********************************************************************************************************
 */
-int http_update_save_response(const unsigned char *src_data, int src_data_size)
+static int http_update_resp_on_data(void *ctx, const uint8_t *data, size_t len)
 {
-	/* 首次调用时分配接收缓冲区 */
-	if(!sg_http_update_param.http_response_buff)
-	{
-		sg_http_update_param.http_response_buff_size = (2*1024);
-		sg_http_update_param.http_response_buff = s_http_static_buf;
-		sg_http_update_param.http_response_recv_size = 0;
-	}
-
-	/* 越界检查：总数据不能超过2KB */
-	if( (sg_http_update_param.http_response_recv_size + src_data_size) > (2*1024) ){ return(-1); }
-
-	/* 追加数据到缓冲区，末尾补 '\0' 便于字符串操作 */
-	memcpy( (void *)(sg_http_update_param.http_response_buff + sg_http_update_param.http_response_recv_size), (void *)src_data, src_data_size );
-	sg_http_update_param.http_response_recv_size += src_data_size;
-	sg_http_update_param.http_response_buff[ sg_http_update_param.http_response_recv_size ] = 0;
-
-	return(0);
+    (void)ctx;
+    if ((size_t)s_http_body_len + len > UPDATE_HTTP_BODY_MAX)
+    {
+        ESP_LOGW(TAG_UPDATE_HTTP, "response body overflow (%u+%u)",
+                 (unsigned)s_http_body_len, (unsigned)len);
+        return -1;
+    }
+    memcpy(s_http_body + s_http_body_len, data, len);
+    s_http_body_len += (unsigned int)len;
+    s_http_body[s_http_body_len] = '\0';
+    return 0;
 }
 
 /*
 *********************************************************************************************************
-*    函 数 名: http_update_check_response_completed
-*    功能说明: 检查 HTTP 响应是否接收完成
+*    函 数 名: http_update_reset_body
+*    功能说明: 重置响应体缓冲
 *    形    参: 无
-*    返 回 值:  0  未完成(包头尚未完整，仍在接收中)
-*               1  包头完整但 Body 尚未接收完成
-*               2  完整接收
-*              -1  数据异常(已收1KB仍无包头，或无 Content-Length)
-*              -2  Body 长度超过 8KB 上限
+*    返 回 值: 无
 *********************************************************************************************************
 */
-int http_update_check_response_completed(void)
+static void http_update_reset_body(void)
 {
-	int http_head_size=0;
-	char *pt=NULL;
-	int body_size = 0;
-
-	/* 查找 HTTP 头部结束标记 "\r\n\r\n" */
-	pt = strstr((char *)(sg_http_update_param.http_response_buff), "\r\n\r\n");
-	if(!pt)
-	{
-		/* 已收到1KB数据仍未找到头部结束符，视为异常 */
-		if(sg_http_update_param.http_response_recv_size >= 1024){ return(-1); }
-		return(0);
-	}
-	pt += 4;
-	http_head_size = ( pt - (char*)(sg_http_update_param.http_response_buff) );
-
-	/* 从 HTTP 头部中提取 Content-Length */
-	pt = strstr((char *)(sg_http_update_param.http_response_buff), "Content-Length:");
-	if( !pt || (pt >= (char *)(sg_http_update_param.http_response_buff) + http_head_size) ){ return(-1); }
-	pt+=15;
-	while( ((*pt) == ' ') || ((*pt) == '\t') ){ pt++; }
-	body_size = atoi(pt);
-	if( body_size >= (8*1024) ){ return(-2); }  /* Body 超过限制 */
-
-	/* 判断 Body 是否接收完整 */
-	if( (sg_http_update_param.http_response_recv_size - http_head_size) < body_size){ return(1); }
-
-	return(2);
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: http_update_recv_http_response
-*    功能说明: HTTP 响应接收循环：持续接收直到响应完成或超时
-*    形    参: recv_func   传输层接收函数 int (*)(int *out_size)
-*              close_func  传输层关闭连接函数 void (*)(void)
-*              timeout_ms  超时时间(ms)
-*              head_only   0=需要完整响应体  1=只需要响应头
-*    返 回 值:  0  响应完整接收
-*              -1  接收数据出错(已调用 close_func)
-*              -2  接收超时(已调用 close_func)
-*              -3  链路断开(已调用 close_func)
-*    备    注: 供 update_lwip / update_gsm 共用，封装超时检测+完整性判断
-*********************************************************************************************************
-*/
-static int http_update_recv_http_response(int (*recv_func)(int *out_size),
-                                    void (*close_func)(void),
-                                    int timeout_ms,
-                                    int head_only)
-{
-	int ret = 0;
-	int cur_recv_size = 0;
-	bool be_timing = false;
-	unsigned int begin_ticks = 0, end_ticks = 0;
-
-	sg_http_update_param.http_response_recv_size = 0;
-
-	while(true)
-	{
-		/* 调用传输层接收一包数据 */
-		ret = recv_func(&cur_recv_size);
-		if(ret == -3)
-		{
-			close_func();
-			return(-3);
-		}
-		if(ret)
-		{
-			close_func();
-			return(-1);
-		}
-
-		/* 本次未收到数据，启动/维持超时计时 */
-		if(!cur_recv_size)
-		{
-			if(!be_timing)
-			{
-				be_timing = true;
-				begin_ticks = xTaskGetTickCount();
-			}
-			else
-			{
-				end_ticks = xTaskGetTickCount();
-				if( (end_ticks - begin_ticks) >= pdMS_TO_TICKS(timeout_ms) )
-				{
-					close_func();
-					return(-2);
-				}
-			}
-			vTaskDelay(pdMS_TO_TICKS(10));
-			continue;
-		}
-		else{ be_timing = false; }
-
-		/* 检查 HTTP 响应是否接收完成 */
-		ret = http_update_check_response_completed();
-		if(head_only)
-		{
-			/* HEAD 请求：只需接收到头部即可 */
-			if(ret == 0){ vTaskDelay(pdMS_TO_TICKS(10)); continue; }
-			else if(ret < 0){ close_func(); return(-1); }
-			else{ break; }
-		}
-		else
-		{
-			/* GET 请求：需要完整响应体，头部异常立即失败退出避免空转超时 */
-			if(ret < 0){ close_func(); return(-1); }
-			if(ret != 2){ vTaskDelay(pdMS_TO_TICKS(10)); continue; }
-			else{ break; }
-		}
-	}
-
-	return(0);
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: http_update_build_info_txt_request
-*    功能说明: 构造获取 info.txt 的 HTTP GET 请求
-*    形    参: buf       输出缓冲区
-*              buf_size  缓冲区大小
-*              host      服务器地址
-*              port      服务器端口
-*    返 回 值:  请求长度  成功
-*              -1        参数或缓冲区异常
-*********************************************************************************************************
-*/
-int http_update_build_info_txt_request(char *buf, int buf_size, const char *host, uint16_t port)
-{
-	char *append_pt = buf;
-	int len = 0;
-
-	if(!buf || !host || (buf_size < 64)){ return(-1); }
-
-	sprintf(append_pt, "GET /%s/info.txt HTTP/1.1\r\n", HARD_NO_STR);
-	append_pt += strlen(append_pt);
-	sprintf(append_pt, "Host: %s:%d\r\n\r\n", host, port);
-	append_pt += strlen(append_pt);
-
-	len = (int)(append_pt - buf);
-	if(len >= buf_size){ return(-1); }
-	return(len);
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: http_update_build_head_request
-*    功能说明: 构造获取文件大小的 HTTP HEAD 请求
-*    形    参: buf       输出缓冲区
-*              buf_size  缓冲区大小
-*              host      服务器地址
-*              port      服务器端口
-*    返 回 值:  请求长度  成功
-*              -1        参数或缓冲区异常
-*********************************************************************************************************
-*/
-int http_update_build_head_request(char *buf, int buf_size, const char *host, uint16_t port)
-{
-	char *append_pt = buf;
-	int len = 0;
-
-	if(!buf || !host || (buf_size < 64)){ return(-1); }
-
-	sprintf(append_pt, "HEAD %s HTTP/1.1\r\n", sg_http_update_param.http_url);
-	append_pt += strlen(append_pt);
-	sprintf(append_pt, "Host: %s:%d\r\n\r\n", host, port);
-	append_pt += strlen(append_pt);
-
-	len = (int)(append_pt - buf);
-	if(len >= buf_size){ return(-1); }
-	return(len);
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: http_update_build_range_request
-*    功能说明: 构造分块下载 crc.bin 的 HTTP GET(Range) 请求
-*    形    参: buf       输出缓冲区
-*              buf_size  缓冲区大小
-*              host      服务器地址
-*              port      服务器端口
-*    返 回 值:  请求长度  成功
-*              -1        参数或缓冲区异常
-*    备    注: 使用 sg_http_update_param.section_current 计算 Range 范围
-*********************************************************************************************************
-*/
-int http_update_build_range_request(char *buf, int buf_size, const char *host, uint16_t port)
-{
-	char *append_pt = buf;
-	int len = 0;
-	unsigned int download_start = 0, download_end = 0;
-
-	if(!buf || !host || (buf_size < 128)){ return(-1); }
-
-	download_start = (sg_http_update_param.section_current * UPDATE_CHUNK_SIZE);
-	download_end = (download_start + UPDATE_CHUNK_SIZE - 1);
-
-	sprintf(append_pt, "GET %s HTTP/1.1\r\n", sg_http_update_param.http_url);
-	append_pt += strlen(append_pt);
-	sprintf(append_pt, "Host: %s:%d\r\n", host, port);
-	append_pt += strlen(append_pt);
-	sprintf(append_pt, "Range: bytes=%d-%d\r\n\r\n", download_start, download_end);
-	append_pt += strlen(append_pt);
-
-	len = (int)(append_pt - buf);
-	if(len >= buf_size){ return(-1); }
-	return(len);
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: http_update_finish_get_info_txt
-*    功能说明: info.txt 公共收尾：接收响应、解析版本、提取升级 URL
-*    形    参: recv_func  传输层接收函数
-*              close_func 传输层关闭连接函数
-*    返 回 值:  0/1/2  同 http_update_chack_version
-*              -3/-5/-6 出错
-*********************************************************************************************************
-*/
-int http_update_finish_get_info_txt(int (*recv_func)(int *out_size),
-                                    void (*close_func)(void))
-{
-	int ret = 0, res = 0;
-
-	ret = http_update_recv_http_response(recv_func, close_func, 10000, 0);
-	if(ret)
-	{
-		if(ret == -2){ return(-6); }
-		return(-3);
-	}
-
-	close_func();
-
-	ret = http_update_chack_version();
-	if(ret < 0){ return(-5); }
-
-	if(ret == 1)
-	{
-		res = http_update_get_url();
-		if(res){ return(-6); }
-	}
-
-	return(ret);
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: http_update_finish_get_crc_bin_size
-*    功能说明: crc.bin 文件大小查询公共收尾：接收 HEAD 响应并解析 Content-Length
-*    形    参: recv_func  传输层接收函数
-*              close_func 传输层关闭连接函数
-*    返 回 值:  0  成功
-*              -5/-6/-7 出错
-*********************************************************************************************************
-*/
-int http_update_finish_get_crc_bin_size(int (*recv_func)(int *out_size),
-                                         void (*close_func)(void))
-{
-	int ret = 0;
-
-	ret = http_update_recv_http_response(recv_func, close_func, 10000, 1);
-	if(ret)
-	{
-		if(ret == -2){ return(-6); }
-		return(-5);
-	}
-
-	close_func();
-
-	ret = http_update_get_crc_bin_size(NULL);
-	if(ret < 0){ return(-7); }
-
-	return(0);
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: http_update_recv_parse_one_chunk
-*    功能说明: 接收并解析单个 crc.bin 分块(完整 HTTP 响应 + CRC 校验 + 写 Flash)
-*    形    参: recv_func  传输层接收函数
-*              close_func 传输层关闭连接函数
-*    返 回 值:  0   本分块成功
-*               1   CRC 校验失败，需重试当前分块
-*              -1   链路异常或超时，需重连
-*              -2   其它致命错误
-*********************************************************************************************************
-*/
-int http_update_recv_parse_one_chunk(int (*recv_func)(int *out_size),
-                                      void (*close_func)(void))
-{
-	int ret = 0;
-
-	ret = http_update_recv_http_response(recv_func, close_func, 10000, 0);
-	if(ret == -3 || ret == -2){ return(-1); }
-	if(ret == -1){ return(-2); }
-
-	printf("\n Bulk: %u/%u\n", sg_http_update_param.section_current, sg_http_update_param.section_total);
-
-	ret = http_update_parse_crc_bin_data();
-	if(ret == -5){ return(1); }
-	if(ret){ return(-2); }
-
-	return(0);
+    s_http_body_len = 0;
+    s_http_body[0] = '\0';
 }
 
 /*
 *********************************************************************************************************
 *    函 数 名: http_update_chack_version
-*    功能说明: 解析 info.txt 响应，比对版本号并提取升级包 URL
+*    功能说明: 解析 info.txt 响应体，比对版本号并提取升级包 URL
 *    形    参: 无
 *    返 回 值:  0    版本一致，无需升级
 *               1    版本不一致，需要升级
-*              -1    非 200 OK 响应
-*              -2    未找到 HTTP Body
-*              -3    未找到 "version" 字段
-*              -4/-5 版本号格式错误
-*              -6    版本号长度异常 或 未找到 "url" 字段
-*              -7/-8 url 格式错误
-*              -9    url 长度异常
-*              -10   未知错误(不应到达)
-*    备    注: 设备版本号格式: HARD_NO_STR-SOFT_NO_STR
+*              -1    未找到合法 "version" 字段
+*              -4    未找到合法 "url" 字段
+*    备    注: version 支持 "HARD_NO_STR-SOFT_NO_STR" 或纯 "SOFT_NO_STR" 两种写法；
+*              兼容正式服务器单片机 info.txt 的分号分隔与末尾分号写法：
+*              {"version":"H-S";"url":"http://...";}（标准逗号 JSON 同样支持）
 *********************************************************************************************************
 */
+static void http_update_normalize_info_json(void)
+{
+    size_t r = 0, w = 0;
+    bool in_str = false, esc = false;
+
+    while (r < s_http_body_len)
+    {
+        char c = (char)s_http_body[r++];
+        if (in_str)
+        {
+            s_http_body[w++] = (uint8_t)c;
+            if (esc) { esc = false; }
+            else if (c == '\\') { esc = true; }
+            else if (c == '"') { in_str = false; }
+            continue;
+        }
+        if (c == '"') { in_str = true; s_http_body[w++] = (uint8_t)c; continue; }
+        if (c == ';') { c = ','; }
+        if (c == ',')
+        {
+            /* 丢弃紧邻 } 或 ] 之前的逗号（兼容 ";}" 产生的尾逗号） */
+            size_t k = r;
+            while (k < s_http_body_len &&
+                   (s_http_body[k] == ' ' || s_http_body[k] == '\t' ||
+                    s_http_body[k] == '\r' || s_http_body[k] == '\n')) { k++; }
+            if (k < s_http_body_len && (s_http_body[k] == '}' || s_http_body[k] == ']')) { continue; }
+        }
+        s_http_body[w++] = (uint8_t)c;
+    }
+    s_http_body[w] = '\0';
+    s_http_body_len = (unsigned int)w;
+}
+
 int http_update_chack_version(void)
 {
-	char *str, *pt1, *pt2, *http_body = NULL;
-	int ret = 0, version_str_len = 0, url_len = 0;
-	char dev_string[50]= {0};
-	sprintf(dev_string,"%s-%s",HARD_NO_STR,SOFT_NO_STR);  /* 组装本地设备版本号 */
+    http_update_normalize_info_json();
+    cJSON *root = cJSON_ParseWithLength((const char *)s_http_body, s_http_body_len);
+    cJSON *ver = root ? cJSON_GetObjectItemCaseSensitive(root, "version") : NULL;
+    cJSON *url = root ? cJSON_GetObjectItemCaseSensitive(root, "url") : NULL;
+    char dev_string[64] = {0};
+    int ret;
 
-	/* 验证 HTTP 状态码是否为 200 OK */
-	ret = strncmp( (char*)(sg_http_update_param.http_response_buff), "HTTP/1.1 200 OK\r\n", 17);
-	if(ret){ return(-1); }
+    if (!cJSON_IsString(ver) || ver->valuestring == NULL || ver->valuestring[0] == '\0' ||
+        strlen(ver->valuestring) >= sizeof(sg_http_update_param.update_version))
+    {
+        cJSON_Delete(root);
+        return(-1);
+    }
+    if (!cJSON_IsString(url) || url->valuestring == NULL || url->valuestring[0] == '\0' ||
+        strlen(url->valuestring) >= sizeof(sg_http_update_param.update_url))
+    {
+        cJSON_Delete(root);
+        return(-4);
+    }
 
-	/* 定位 HTTP Body 起始位置 */
-	http_body = strstr( (char*)(sg_http_update_param.http_response_buff), "\r\n\r\n" );
-	if(!http_body){ return(-2); }
-	http_body += 4;
+    memset(sg_http_update_param.update_version, 0, sizeof(sg_http_update_param.update_version));
+    strcpy(sg_http_update_param.update_version, ver->valuestring);
+    memset(sg_http_update_param.update_url, 0, sizeof(sg_http_update_param.update_url));
+    strcpy(sg_http_update_param.update_url, url->valuestring);
+    cJSON_Delete(root);
 
-	/* 解析 JSON: "version":"xxx" */
-	str = strstr(http_body, "\"version\":");
-	if(!str){ return(-3); }
+    snprintf(dev_string, sizeof(dev_string), "%s-%s", HARD_NO_STR, SOFT_NO_STR);
 
-	pt1 = str + 10;
-	while( ((*pt1) == ' ') || ((*pt1) == '\t') ){ pt1++; }
-	if( (*pt1) != '\"' ){ return(-4); }
-	pt1++;                              /* 跳过前引号，指向版本号起始 */
-
-	pt2 = strchr(pt1, '\"');            /* 查找版本号结束引号 */
-	if(!pt2){ return(-5); }
-
-	version_str_len = (int)(pt2 - pt1);
-	if( !version_str_len || (version_str_len >= sizeof(sg_http_update_param.update_version)) ){ return(-6); }
-
-	/* 保存版本号 */
-	memset( sg_http_update_param.update_version, 0, sizeof(sg_http_update_param.update_version) );
-	memcpy(sg_http_update_param.update_version, pt1, version_str_len);
-
-	/* 解析 JSON: "url":"xxx" */
-	str = strstr(http_body, "\"url\":");
-	if(!str){ return(-6); }
-
-	pt1 = str + 6;
-	while( ((*pt1) == ' ') || ((*pt1) == '\t') ){ pt1++; }
-	if( (*pt1) != '\"' ){ return(-7); }
-	pt1++;                              /* 跳过前引号，指向 URL 起始 */
-
-	pt2 = strchr(pt1, '\"');            /* 查找 URL 结束引号 */
-	if(!pt2){ return(-8); }
-
-	url_len = (int)(pt2 - pt1);
-	if( !url_len || (url_len >= sizeof(sg_http_update_param.update_url)) ){ return(-9); }
-
-	/* 保存升级包 URL */
-	memset(sg_http_update_param.update_url, 0, sizeof(sg_http_update_param.update_url));
-	memcpy(sg_http_update_param.update_url, pt1, url_len);
-
-	/* 比对版本号：0 表示相同，非 0 表示不同 */
-	ret = strcmp(dev_string, sg_http_update_param.update_version);
-	if(ret){ return(1); }
-	else if(!ret){ return(2); }
-
-	return(-10);
+    /* 与完整硬件-软件版本号或纯软件版本号一致均视为无需升级 */
+    ret = strcmp(dev_string, sg_http_update_param.update_version);
+    if (ret != 0 && strcmp(SOFT_NO_STR, sg_http_update_param.update_version) == 0) { ret = 0; }
+    return (ret != 0) ? 1 : 0;
 }
 
 /*
@@ -462,194 +170,506 @@ int http_update_chack_version(void)
 *              -6  带端口号时缺少路径 '/'
 *              -8  路径长度异常
 *    备    注: 支持格式: http://host:port/path 或 http://host/path
-*              未指定主机时使用默认服务器 IP
 *********************************************************************************************************
 */
 int http_update_get_url(void)
 {
-	char *scan_pt = NULL;
-	char *pt1, *pt2;
-	unsigned int len = 0, port_val = 0;
-	update_param_t *updateparam = NULL;
+    char *scan_pt = NULL;
+    char *pt1, *pt2;
+    unsigned int len = 0, port_val = 0;
+    update_param_t *updateparam = NULL;
 
-	/* 跳过协议前缀 http:// (不支持 https) */
-	if(!strncmp(sg_http_update_param.update_url, "http://", 7)){ scan_pt = sg_http_update_param.update_url + 7; }
-	else if(!strncmp(sg_http_update_param.update_url, "https://", 8)){ return(-1); }
-	else{ scan_pt = sg_http_update_param.update_url; }
+    /* 跳过协议前缀 http:// (不支持 https) */
+    if (!strncmp(sg_http_update_param.update_url, "http://", 7)) { scan_pt = sg_http_update_param.update_url + 7; }
+    else if (!strncmp(sg_http_update_param.update_url, "https://", 8)) { return(-1); }
+    else { scan_pt = sg_http_update_param.update_url; }
 
-	pt1 = scan_pt;
-	pt2 = strchr(pt1, ':');
-	if(!pt2)  /* 无端口号，使用默认端口80 */
-	{
-		pt2 = strchr(pt1, '/');
-		if(!pt2){ return(-2); }
+    pt1 = scan_pt;
+    pt2 = strchr(pt1, ':');
+    if (!pt2)  /* 无端口号，使用默认端口80 */
+    {
+        pt2 = strchr(pt1, '/');
+        if (!pt2) { return(-2); }
 
-		len = (unsigned int)(pt2 - pt1);
-		if(!len)  /* 主机名为空，使用默认服务器 IP */
-		{
-			updateparam = update_get_infor_data_function();
-			sprintf(sg_http_update_param.http_host, "%d.%d.%d.%d", updateparam->ip[0], updateparam->ip[1], updateparam->ip[2], updateparam->ip[3]);
-		}
-		else  /* 保存域名/IP */
-		{
-			if( len >= sizeof(sg_http_update_param.http_host) ){ return(-3); }
-			memset(sg_http_update_param.http_host, 0, sizeof(sg_http_update_param.http_host));
-			memcpy(sg_http_update_param.http_host, pt1, len);
-		}
+        len = (unsigned int)(pt2 - pt1);
+        if (!len)  /* 主机名为空，使用默认服务器 IP */
+        {
+            updateparam = update_get_infor_data_function();
+            snprintf(sg_http_update_param.http_host, sizeof(sg_http_update_param.http_host),
+                     "%d.%d.%d.%d", updateparam->ip[0], updateparam->ip[1],
+                     updateparam->ip[2], updateparam->ip[3]);
+        }
+        else
+        {
+            if (len >= sizeof(sg_http_update_param.http_host)) { return(-3); }
+            memset(sg_http_update_param.http_host, 0, sizeof(sg_http_update_param.http_host));
+            memcpy(sg_http_update_param.http_host, pt1, len);
+        }
 
-		sg_http_update_param.http_port = 80;  /* 默认 HTTP 端口 */
-		scan_pt = pt2;
-	}
-	else  /* 有端口号 */
-	{
-		len = (unsigned int)(pt2 - pt1);
-		if(!len)  /* 主机名为空 */
-		{
-			updateparam = update_get_infor_data_function();
-			sprintf(sg_http_update_param.http_host, "%d.%d.%d.%d", updateparam->ip[0], updateparam->ip[1], updateparam->ip[2], updateparam->ip[3]);
-		}
-		else
-		{
-			if( len >= sizeof(sg_http_update_param.http_host) ){ return(-4); }
-			memset(sg_http_update_param.http_host, 0, sizeof(sg_http_update_param.http_host));
-			memcpy(sg_http_update_param.http_host, pt1, len);
-		}
+        sg_http_update_param.http_port = 80;
+        scan_pt = pt2;
+    }
+    else  /* 有端口号 */
+    {
+        len = (unsigned int)(pt2 - pt1);
+        if (!len)
+        {
+            updateparam = update_get_infor_data_function();
+            snprintf(sg_http_update_param.http_host, sizeof(sg_http_update_param.http_host),
+                     "%d.%d.%d.%d", updateparam->ip[0], updateparam->ip[1],
+                     updateparam->ip[2], updateparam->ip[3]);
+        }
+        else
+        {
+            if (len >= sizeof(sg_http_update_param.http_host)) { return(-4); }
+            memset(sg_http_update_param.http_host, 0, sizeof(sg_http_update_param.http_host));
+            memcpy(sg_http_update_param.http_host, pt1, len);
+        }
 
-		/* 解析端口号 */
-		port_val = atoi(pt2 + 1);
-		if(!port_val || (port_val >= 0xFFFF)){ return(-5); }
-		sg_http_update_param.http_port = (unsigned short)port_val;
+        port_val = (unsigned int)atoi(pt2 + 1);
+        if (!port_val || (port_val >= 0xFFFF)) { return(-5); }
+        sg_http_update_param.http_port = (unsigned short)port_val;
 
-		pt1 = pt2 + 1;
-		pt1 = strchr(pt1, '/');  /* 跳过端口号，查找路径起始 '/' */
-		if(!pt1){ return(-6); }
-		scan_pt = pt1;
-	}
+        pt1 = strchr(pt2 + 1, '/');
+        if (!pt1) { return(-6); }
+        scan_pt = pt1;
+    }
 
-	/* 保存 URL 路径部分 */
-	pt1 = scan_pt;
-	len = (unsigned int)strlen(pt1);
-	if( !len || (len >= sizeof(sg_http_update_param.http_url)) ){ return(-8); }
-	memset(sg_http_update_param.http_url, 0, sizeof(sg_http_update_param.http_url));
-	memcpy(sg_http_update_param.http_url, pt1, len);
+    /* 保存 URL 路径部分 */
+    pt1 = scan_pt;
+    len = (unsigned int)strlen(pt1);
+    if (!len || (len >= sizeof(sg_http_update_param.http_url))) { return(-8); }
+    memset(sg_http_update_param.http_url, 0, sizeof(sg_http_update_param.http_url));
+    memcpy(sg_http_update_param.http_url, pt1, len);
 
-	return(0);
+    return(0);
 }
 
 /*
 *********************************************************************************************************
 *    函 数 名: http_update_get_crc_bin_size
-*    功能说明: 从 HTTP 响应中提取 crc.bin 文件大小，计算分块参数
+*    功能说明: 根据 HEAD Content-Length 计算分块参数
 *    形    参: file_size  输出 文件总大小
 *    返 回 值:  0  成功
-*              -1  非 200 OK 响应
-*              -2  未找到 Content-Length 字段
 *              -3  文件大小不是 UPDATE_CHUNK_SIZE 的整数倍
 *********************************************************************************************************
 */
 int http_update_get_crc_bin_size(unsigned int *file_size)
 {
-	char *str;
-	int ret = 0;
-	unsigned int len = 0;
+    unsigned int len = s_http_body_len;
 
-	/* 验证 HTTP 状态码 */
-	ret = strncmp( (char*)(sg_http_update_param.http_response_buff), "HTTP/1.1 200 OK\r\n", 17);
-	if(ret){ return(-1); }
+    if (file_size) { (*file_size) = len; }
 
-	/* 提取 Content-Length */
-	str = strstr( (char*)(sg_http_update_param.http_response_buff), "Content-Length:" );
-	if(!str){ return(-2); }
-	str += 15;
+    /* 计算分块参数：每块数据 UPDATE_CHUNK_SIZE-2 字节 + 末尾 2 字节 CRC16 */
+    sg_http_update_param.crcfile_length = len;
+    sg_http_update_param.section_len = (UPDATE_CHUNK_SIZE - 2);
+    if (len % UPDATE_CHUNK_SIZE) { return(-3); }
 
-	while( ((*str) == ' ') || ((*str) == '\t') ){ str++; }
-
-	len = (unsigned int)atol(str);
-
-	if(file_size){ (*file_size) = len; }
-
-	/* 计算分块参数：每块数据去掉2字节 CRC 校验 */
-	sg_http_update_param.crcfile_length = len;
-	sg_http_update_param.section_len = (UPDATE_CHUNK_SIZE - 2);
-	if(len % UPDATE_CHUNK_SIZE){ return(-3); }  /* 文件大小必须为块大小的整数倍 */
-	sg_http_update_param.section_total = (len / UPDATE_CHUNK_SIZE);
-	sg_http_update_param.section_current = 0;
-
-	return(0);
+    sg_http_update_param.section_total = (uint16_t)(len / UPDATE_CHUNK_SIZE);
+    sg_http_update_param.section_current = 0;
+    return(0);
 }
 
 /*
 *********************************************************************************************************
 *    函 数 名: http_update_parse_crc_bin_data
-*    功能说明: 解析分段下载的 crc.bin 数据块，校验 CRC 后写入 SPI Flash
+*    功能说明: 校验当前 s_http_body 单个 crc.bin 分块的 CRC16 并写入 OTA 目标分区
 *    形    参: 无
-*    返 回 值:  0  成功
-*              -1  非 206 Partial Content 响应
-*              -2  未找到 Content-Length 字段
-*              -3  Content-Length 与预期块大小不一致
-*              -4  未找到 HTTP Body
-*              -5  CRC16 校验失败
-*    备    注: 每次调用处理一个分块，分块末尾 2 字节为 CRC16 校验值
+*    返 回 值:  0   本分块成功
+*              -3  分块长度异常
+*              -5  CRC16 校验失败（需重试当前分块）
+*              -6  写分区失败
 *********************************************************************************************************
 */
 int http_update_parse_crc_bin_data(void)
 {
-	char *pt = NULL;
-	int ret = 0;
-	unsigned int len = 0;
-	unsigned char *body_pt = NULL;
-	uint16_t count_crc = 0, section_crc = 0;
+    unsigned char *body_pt = s_http_body;
+    uint16_t count_crc = 0, section_crc = 0;
 
-	/* 验证 HTTP 响应码(分块下载使用 206) */
-	ret = strncmp( (char*)(sg_http_update_param.http_response_buff), "HTTP/1.1 206 Partial Content", 28);
-	if(ret){ return(-1); }
+    if (s_http_body_len != UPDATE_CHUNK_SIZE) { return(-3); }
 
-	/* 提取 Content-Length 并校验长度 */
-	pt = strstr( (char*)(sg_http_update_param.http_response_buff), "Content-Length:" );
-	if(!pt){ return(-2); }
-	pt += 15;
+    /* CRC16 校验：计算数据体 CRC 并与包尾 2 字节（大端）比对 */
+    count_crc = CRC16_MODBUS(body_pt, (UPDATE_CHUNK_SIZE - 2));
+    section_crc = (uint16_t)((body_pt[UPDATE_CHUNK_SIZE - 2] << 8) | body_pt[UPDATE_CHUNK_SIZE - 1]);
+    if (count_crc != section_crc) { return(-5); }
 
-	while( ((*pt) == ' ') || ((*pt) == '\t') ){ pt++; }
+    /* 写入 ESP32-P4 下一个 OTA 分区（顺序偏移由 update_ota_write_chunk 校验） */
+    if (update_ota_write_chunk(body_pt, sg_http_update_param.section_current,
+                             sg_http_update_param.section_len) != 0) { return(-6); }
 
-	len = (unsigned int)atol(pt);
-	if(len != UPDATE_CHUNK_SIZE){ return(-3); }
+    (sg_http_update_param.section_current)++;
+    return(0);
+}
 
-	/* 定位 HTTP Body */
-	pt = strstr(pt, "\r\n\r\n");
-	if(!pt){ return(-4); }
-	body_pt = (unsigned char *)(pt + 4);
+/*
+*********************************************************************************************************
+*    函 数 名: http_update_get_info_txt
+*    功能说明: 通过 http_client 获取 /<HARD_NO_STR>/info.txt 并解析版本号/升级 URL
+*    形    参: via_rndis        false=有线，true=4G RNDIS
+*              server_ipaddr 升级服务器 IP
+*              server_port   升级服务器端口
+*    返 回 值:  0 版本一致无需升级；1 有新版可升级；负值传输或解析错误
+*********************************************************************************************************
+*/
+int http_update_get_info_txt(bool via_rndis, ip_addr_t *server_ipaddr, uint16_t server_port)
+{
+    http_client_req_t req = {0};
+    char host[24] = {0};
+    char path[96] = {0};
+    int status = 0;
+    int ret;
 
-	/* CRC16 校验：计算数据体 CRC 并与包尾 2 字节校验值比对 */
-	count_crc = CRC16_MODBUS(body_pt, (UPDATE_CHUNK_SIZE-2));
-	section_crc = ( (body_pt[UPDATE_CHUNK_SIZE - 2] << 8) | (body_pt[UPDATE_CHUNK_SIZE - 1]) );
-	if(count_crc != section_crc){ return(-5); }
+    if (server_ipaddr == NULL) { return(-1); }
+    snprintf(host, sizeof(host), "%s", ipaddr_ntoa(server_ipaddr));
+    snprintf(path, sizeof(path), "/%s/info.txt", HARD_NO_STR);
 
-	/* 直接写入 ESP32-P4 OTA 目标分区对应块偏移 */
-	if(ota_port_write_chunk(body_pt, sg_http_update_param.section_current, sg_http_update_param.section_len) != 0){ return(-6); }
+    http_update_reset_body();
+    req.host = host;
+    req.port = server_port;
+    req.path = path;
+    req.method = HTTP_METHOD_GET;
+    req.via_rndis = via_rndis;
+    req.timeout_ms = 10000;
+    req.on_data = http_update_resp_on_data;
+    req.out_status = &status;
 
-	(sg_http_update_param.section_current)++;
+    if (http_client_request(&req) != 0 || status != 200)
+    {
+        ESP_LOGW(TAG_UPDATE_HTTP, "info.txt request failed (http=%d)", status);
+        update_ota_report_error(UPDATE_ERR_HTTP, "info.txt HTTP request failed");
+        return(-3);
+    }
 
-	return(0);
+    ret = http_update_chack_version();
+    if (ret < 0)
+    {
+        ESP_LOGW(TAG_UPDATE_HTTP, "info.txt JSON invalid (ret=%d)", ret);
+        update_ota_report_error(UPDATE_ERR_FORMAT, "info.txt JSON version/url invalid");
+        return(-5);
+    }
+    if (ret == 1 && http_update_get_url() != 0)
+    {
+        ESP_LOGW(TAG_UPDATE_HTTP, "info.txt url invalid: %s", sg_http_update_param.update_url);
+        update_ota_report_error(UPDATE_ERR_URL, "info.txt url parse failed (http only)");
+        return(-6);
+    }
+    return(ret);
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: http_update_get_crc_bin_file_size
+*    功能说明: 通过 HEAD 请求查询 crc.bin 文件大小并计算分块数
+*    形    参: via_rndis  false=有线，true=4G RNDIS
+*    返 回 值: 0 成功，负值失败
+*********************************************************************************************************
+*/
+int http_update_get_crc_bin_file_size(bool via_rndis)
+{
+    http_client_req_t req = {0};
+    int status = 0;
+    int content_len = 0;
+
+    http_update_reset_body();
+    req.host = sg_http_update_param.http_host;
+    req.port = sg_http_update_param.http_port;
+    req.path = sg_http_update_param.http_url;
+    req.method = HTTP_METHOD_HEAD;
+    req.via_rndis = via_rndis;
+    req.timeout_ms = 10000;
+    req.on_data = http_update_resp_on_data;
+    req.out_status = &status;
+    req.out_content_length = &content_len;
+
+    if (http_client_request(&req) != 0 || status != 200 || content_len <= 0)
+    {
+        ESP_LOGW(TAG_UPDATE_HTTP, "HEAD crc.bin failed (http=%d len=%d)", status, content_len);
+        update_ota_report_error(UPDATE_ERR_HTTP, "HEAD crc.bin failed");
+        return(-5);
+    }
+    /* HEAD 响应无 Body，以 Content-Length 作为文件大小供分块计算 */
+    s_http_body_len = (unsigned int)content_len;
+    if (http_update_get_crc_bin_size(NULL) < 0)
+    {
+        update_ota_report_error(UPDATE_ERR_SIZE, "crc.bin size not aligned to block");
+        return(-7);
+    }
+    return(0);
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: http_update_get_crc_bin_file_data
+*    功能说明: 下载“当前 section_current 这一块”crc.bin（Range 请求），校验 CRC16 并顺序写入 OTA 分区。
+*              本函数不清零 section_current，调用方可在 CRC/网络失败时直接重试本块而保持 Flash 偏移一致。
+*    形    参: via_rndis  false=有线，true=4G RNDIS
+*    返 回 值:  0  当前块成功写入（section_current 已加 1）
+*               1  CRC 校验失败，可重试当前块
+*              -1  链路异常/超时或块长度不足，可重试当前块
+*              -2  其它致命错误（非 206 响应或 Flash 写入失败）
+*********************************************************************************************************
+*/
+int http_update_get_crc_bin_file_data(bool via_rndis)
+{
+    http_client_req_t req = {0};
+    char range[48] = {0};
+    int status = 0;
+    int ret;
+
+    if (update_ota_is_cancelled())
+    {
+        update_ota_report_error(UPDATE_ERR_CANCEL, "cancelled");
+        return(-2);
+    }
+    if (sg_http_update_param.section_current >= sg_http_update_param.section_total) { return(0); }
+
+    uint32_t start = (uint32_t)sg_http_update_param.section_current * UPDATE_CHUNK_SIZE;
+    uint32_t end = start + UPDATE_CHUNK_SIZE - 1;
+
+    snprintf(range, sizeof(range), "bytes=%lu-%lu",
+             (unsigned long)start, (unsigned long)end);
+
+    http_update_reset_body();
+    req.host = sg_http_update_param.http_host;
+    req.port = sg_http_update_param.http_port;
+    req.path = sg_http_update_param.http_url;
+    req.method = HTTP_METHOD_GET;
+    req.range = range;
+    req.via_rndis = via_rndis;
+    req.timeout_ms = 10000;
+    req.on_data = http_update_resp_on_data;
+    req.out_status = &status;
+
+    if (http_client_request(&req) != 0) { return(-1); }
+    if (status != 206)
+    {
+        ESP_LOGW(TAG_UPDATE_HTTP, "Range request got HTTP %d (server must support Range)", status);
+        update_ota_report_error(UPDATE_ERR_HTTP, "Range HTTP status != 206");
+        return(-2);
+    }
+
+    ret = http_update_parse_crc_bin_data();
+    if (ret == -5) { return(1); }
+    if (ret == -3) { return(-1); }
+    if (ret != 0) { return(-2); }
+    return(0);
+}
+
+/* ---------------- 标准 Demo.bin HTTP URL 流式直写 ---------------- */
+
+typedef struct
+{
+    int *status_ptr;        /* 指向 http_client_request 的 out_status，收 Body 前已填充 */
+    int content_len;        /* HTTP Content-Length，chunked 时为负/0 */
+    bool via_rndis;         /* true=4G RNDIS 通道 */
+    bool begun;             /* 已开启 OTA 写会话 */
+    uint32_t rx_bytes;      /* 已接收并写入的固件字节数 */
+    uint32_t last_log;      /* 上次打印日志时的字节数 */
+    bool fatal_err;         /* 回调内已产生写 Flash/参数错误并上报，外层不再覆盖原因 */
+} url_bin_ctx_t;
+
+/*
+*********************************************************************************************************
+*    函 数 名: http_update_url_parse
+*    功能说明: 解析 http://host[:port]/path URL 为主机、端口、路径
+*    形    参: url 输入 URL；host/host_size 输出主机；port 输出端口；path/path_size 输出路径
+*    返 回 值: 0 成功，-1 非法或不支持 https
+*********************************************************************************************************
+*/
+static int http_update_url_parse(const char *url, char *host, size_t host_size,
+                                 uint16_t *port, char *path, size_t path_size)
+{
+    if (url == NULL || host == NULL || port == NULL || path == NULL) { return(-1); }
+    if (strncmp(url, "http://", 7) != 0) { return(-1); }
+
+    const char *p = url + 7;
+    const char *slash = strchr(p, '/');
+    const char *colon = strchr(p, ':');
+    size_t host_len;
+
+    if (slash == NULL) { return(-1); }
+    if (colon != NULL && colon < slash)
+    {
+        host_len = (size_t)(colon - p);
+        unsigned long pv = 0;
+        const char *c = colon + 1;
+        if (c == slash) { return(-1); }
+        while (c < slash)
+        {
+            if (*c < '0' || *c > '9') { return(-1); }
+            pv = pv * 10UL + (unsigned long)(*c - '0');
+            if (pv > 65535UL) { return(-1); }
+            c++;
+        }
+        if (pv == 0) { return(-1); }
+        *port = (uint16_t)pv;
+    }
+    else
+    {
+        host_len = (size_t)(slash - p);
+        *port = 80;
+    }
+
+    if (host_len == 0 || host_len >= host_size) { return(-1); }
+    size_t path_len = strlen(slash);
+    if (path_len == 0 || path_len >= path_size) { return(-1); }
+
+    memcpy(host, p, host_len);
+    host[host_len] = '\0';
+    memcpy(path, slash, path_len + 1);
+    return(0);
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: http_update_url_on_data
+*    功能说明: HTTP 200 响应体流式回调：首包开启下一个 OTA 分区，后续数据块直接 esp_ota_write
+*    形    参: vctx 上下文；data 数据块；len 长度
+*    返 回 值: 0 继续接收，-1 中止本次 HTTP 接收
+*********************************************************************************************************
+*/
+static int http_update_url_on_data(void *vctx, const uint8_t *data, size_t len)
+{
+    url_bin_ctx_t *ctx = (url_bin_ctx_t *)vctx;
+
+    if (ctx->status_ptr == NULL || *ctx->status_ptr != 200) { return(-1); }
+    if (update_ota_is_cancelled())
+    {
+        update_ota_report_error(UPDATE_ERR_CANCEL, "cancelled");
+        return(-1);
+    }
+
+    if (!ctx->begun)
+    {
+        size_t expect = (ctx->content_len > 0) ? (size_t)ctx->content_len : 0U;
+        if (update_ota_begin_stream(expect, UPDATE_MODE_URL, ctx->via_rndis) != ESP_OK)
+        {
+            ctx->fatal_err = true;
+            return(-1);
+        }
+        ctx->begun = true;
+    }
+
+    if (update_ota_write_stream(data, len) != ESP_OK)
+    {
+        ctx->fatal_err = true;
+        return(-1);
+    }
+
+    ctx->rx_bytes += (uint32_t)len;
+    if (ctx->rx_bytes - ctx->last_log >= (128U * 1024U))
+    {
+        ctx->last_log = ctx->rx_bytes;
+        ESP_LOGI(TAG_UPDATE_HTTP, "URL OTA received/written %lu bytes",
+                 (unsigned long)ctx->rx_bytes);
+    }
+    wdt_feed();
+    return(0);
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: http_update_url_bin_download
+*    功能说明: 从 http:// URL 一次性流式下载标准 Demo.bin 到下一个 OTA 分区并校验切换启动项（不自动重启）
+*    形    参: url 完整 http:// 地址；via_rndis false=有线，true=4G RNDIS
+*    返 回 值: 0 成功（已 esp_ota_end 校验并 esp_ota_set_boot_partition），-1 失败（已 abort，不影响原分区）
+*********************************************************************************************************
+*/
+int http_update_url_bin_download(const char *url, bool via_rndis)
+{
+    http_client_req_t req = {0};
+    char host[64] = {0};
+    char path[400] = {0};
+    uint16_t port = 80;
+    int status = 0;
+    int content_len = 0;
+
+    if (http_update_url_parse(url, host, sizeof(host), &port, path, sizeof(path)) != 0)
+    {
+        update_ota_report_error(UPDATE_ERR_URL, "invalid URL (require http://host[:port]/path)");
+        return(-1);
+    }
+
+    ESP_LOGI(TAG_UPDATE_HTTP, "URL OTA start: http://%s:%u%s (via_rndis=%d)",
+             host, (unsigned)port, path, via_rndis ? 1 : 0);
+
+    url_bin_ctx_t ctx = {0};
+    ctx.status_ptr = &status;
+    ctx.via_rndis = via_rndis;
+    ctx.content_len = 0;
+
+    req.host = host;
+    req.port = port;
+    req.path = path;
+    req.method = HTTP_METHOD_GET;
+    req.via_rndis = via_rndis;
+    req.timeout_ms = 20000;
+    req.on_data = http_update_url_on_data;
+    req.ctx = &ctx;
+    req.out_status = &status;
+    req.out_content_length = &ctx.content_len;
+
+    int ret = http_client_request(&req);
+    content_len = ctx.content_len;  /* http_client_request 在读 Body 前已填充 Content-Length */
+    if (status != 200)
+    {
+        ESP_LOGW(TAG_UPDATE_HTTP, "URL OTA failed: HTTP status %d", status);
+        if (!ctx.fatal_err)
+        {
+            update_ota_report_error(UPDATE_ERR_HTTP, "URL download HTTP status != 200");
+        }
+        update_ota_abort();
+        return(-1);
+    }
+    if (ret != 0 || !ctx.begun)
+    {
+        ESP_LOGW(TAG_UPDATE_HTTP, "URL OTA failed: http ret=%d begun=%d fatal=%d",
+                 ret, ctx.begun ? 1 : 0, ctx.fatal_err ? 1 : 0);
+        if (!ctx.fatal_err)
+        {
+            update_ota_report_error(UPDATE_ERR_NET, "URL stream aborted or connection closed");
+        }
+        update_ota_abort();
+        return(-1);
+    }
+    if (content_len > 0 && ctx.rx_bytes != (uint32_t)content_len)
+    {
+        ESP_LOGW(TAG_UPDATE_HTTP, "URL OTA size mismatch: got %lu expect %d",
+                 (unsigned long)ctx.rx_bytes, content_len);
+        update_ota_report_error(UPDATE_ERR_SIZE, "URL download truncated size mismatch");
+        update_ota_abort();
+        return(-1);
+    }
+
+    if (update_ota_end_stream(true) != ESP_OK)
+    {
+        update_ota_report_error(UPDATE_ERR_VERIFY, "esp_ota_end/set_boot failed");
+        update_ota_abort();
+        return(-1);
+    }
+
+    ESP_LOGI(TAG_UPDATE_HTTP, "URL OTA verified OK, total %lu bytes, boot partition switched",
+             (unsigned long)ctx.rx_bytes);
+    return(0);
 }
 
 /*
 *********************************************************************************************************
 *    函 数 名: http_update_success_reboot
-*    功能说明: 升级成功后写入 Boot 参数并重启系统
+*    功能说明: 升级成功后写入 Boot 参数并重启系统（不返回）
 *    形    参: 无
 *    返 回 值: 无
-*    备    注: 保存分块信息到 SPI Flash 参数区，卸载文件系统后软复位进入 Boot 升级流程
 *********************************************************************************************************
 */
 void http_update_success_reboot(void)
 {
-    ota_port_finish_and_reboot(sg_http_update_param.section_total, sg_http_update_param.section_len);
+    update_ota_finish_and_reboot(sg_http_update_param.section_total, sg_http_update_param.section_len);
 }
 
 /*
 *********************************************************************************************************
 *    函 数 名: http_update_failed
-*    功能说明: 升级失败时写入失败状态到 Boot 参数区
+*    功能说明: 升级失败时中止未完成的写会话，写入失败状态到 NVS Boot 参数区（供平台/重启后查询）
 *    形    参: 无
 *    返 回 值: 无
 *********************************************************************************************************
@@ -661,7 +681,7 @@ void http_update_failed(void)
     p.section_count = 0;
     p.section_size = 0;
     p.update_status = UPDATE_FAILED;
-    ota_port_abort();
+    update_ota_abort();
     update_write_boot_param(&p);
 }
 

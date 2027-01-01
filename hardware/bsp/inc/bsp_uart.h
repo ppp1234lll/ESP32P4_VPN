@@ -26,6 +26,8 @@
 void ctrl_uart_init(void);                                       // 控制板串口初始化
 int ctrl_uart_send(const uint8_t *data, uint32_t len);            // 发送数据，返回实际发送字节数
 int ctrl_uart_read(uint8_t *buf, uint32_t len, uint32_t timeout_ms); // 接收数据，返回实际读取字节数
+int ctrl_uart_set_baud(uint32_t baud);                           // 动态修改控制板串口波特率
+int ctrl_uart_set_inverse(uint8_t enable);                       // 动态设置收发信号反相（0=正常 1=反相）
 void ctrl_uart_test(void);                                        // 控制板串口测试（收到的数据原样回发并打印）
 
 #endif

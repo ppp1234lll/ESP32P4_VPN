@@ -18,7 +18,6 @@
 extern "C" {
 #endif
 
-void  port_scan_timer_function(void);
 void  port_scan_reset_state(void);
 void  port_scan_detection_function(void);
 int8_t port_scan_start(uint8_t ip[4], int port);

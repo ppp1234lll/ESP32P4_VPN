@@ -10,6 +10,8 @@
 *        V1.1    2026-12-26   --       4G 平台连接任务与状态接口声明（基于 ML353 MIP）
 *        V1.2   2026-12-26   --       头文件引用统一：汇总头改引 main.h、功能开关引 config.h（删除重复的
 *                                     app_biz.h/appconfig.h）
+*        V1.3    2026-12-31   --       删除空循环占位任务声明 ecm_test_task_function
+*        V1.4    2027-01-01   --       新增 gsm_request_sim_switch()：Web 手动切换 SIM 卡槽请求接口
 *    Copyright (C), 2026-2026, 蜂鸟 www.flybee.com
 *********************************************************************************************************
 */
@@ -23,8 +25,6 @@
 
 /* 函数声明 */
 void gsm_task_function(void);
-void ecm_test_task_function(void); // ECM 拨号配置验证任务(configUSE_ECM_TEST=1)
-void gsm_task_timer_function(void);
 
 void gsm_tcp_control_function(void);
 void gsm_reset_task_function(void);
@@ -39,6 +39,7 @@ uint8_t gsm_get_network_connect_status_function(void);
 void gsm_set_tcp_cmd(uint8_t cmd);
 void gsm_set_network_reset_function(void);
 void gsm_set_module_reset_function(void);
+void gsm_request_sim_switch(int slot);   /* 手动切换 SIM 卡槽（0=SIM1 外置插卡，1=SIM2 贴片卡，由 gsm 任务执行） */
 
 int8_t gsm_network_status_check(void);
 void gsm_get_log_function(void);

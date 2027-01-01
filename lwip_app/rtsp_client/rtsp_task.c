@@ -15,9 +15,12 @@
 *********************************************************************************************************
 */
 #include "main.h"
+#include "esp_log.h"
 #include "rtsp_task.h"
 #include "lwip_state.h"
 #include "lwip/sockets.h"
+
+static const char *TAG = "rtsp_task";
 
 #define RTSP_PRIO               (6)
 #define RTSP_STK_SIZE           (4096U)             /* ESP-IDF xTaskCreate 栈单位为字节 */
@@ -82,7 +85,7 @@ static void rtsp_thread(void *arg)
 
         if (s_rtsp.ipc_next == 0) {
             if (s_rtsp_round_end_ms == 0 ||
-                (int32_t)(HAL_GetTick() - s_rtsp_round_end_ms) >= 0) {
+                (int32_t)((uint32_t)(esp_timer_get_time() / 1000) - s_rtsp_round_end_ms) >= 0) {
                 s_rtsp.ipc_idx = 0;
                 s_rtsp.rtsp_steps = 0;
                 s_rtsp.ipc_next = 1;
@@ -109,7 +112,7 @@ static void rtsp_thread(void *arg)
 
                 case 2:     /* 发送 RTSP OPTIONS */
                     if (rtsp_send_method(rtsp_ip) == 0) {
-                        s_rtsp_step_ms = HAL_GetTick();
+                        s_rtsp_step_ms = (uint32_t)(esp_timer_get_time() / 1000);
                         s_rtsp.rtsp_steps = 3;
                     } else {
                         s_rtsp.result = 0;
@@ -123,7 +126,7 @@ static void rtsp_thread(void *arg)
                         if (rtsp_deal_recv_data(s_rtsp.recv) == 0) s_rtsp.result = 1;
                         else s_rtsp.result = 0;
                         s_rtsp.rtsp_steps = 9;
-                    } else if (ret < 0 || (HAL_GetTick() - s_rtsp_step_ms) > RTSP_RECV_TIMEOUT_MS) {
+                    } else if (ret < 0 || ((uint32_t)(esp_timer_get_time() / 1000) - s_rtsp_step_ms) > RTSP_RECV_TIMEOUT_MS) {
                         s_rtsp.result = 0;
                         s_rtsp.rtsp_steps = 9;
                     }
@@ -144,27 +147,15 @@ static void rtsp_thread(void *arg)
                     if (s_rtsp.ipc_idx >= LWIP_ETH_MAX_CAMERAS) {
                         s_rtsp.ipc_idx = 0;
                         s_rtsp.ipc_next = 0;
-                        s_rtsp_round_end_ms = HAL_GetTick() + RTSP_SCAN_INTERVAL_MS;
+                        s_rtsp_round_end_ms = (uint32_t)(esp_timer_get_time() / 1000) + RTSP_SCAN_INTERVAL_MS;
                     }
                     break;
             }
         }
 
-        FeedFwdgt();
+        wdt_feed();
         vTaskDelay(pdMS_TO_TICKS(RTSP_STEP_DELAY_MS));
     }
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: rtsp_timer_function
-*    功能说明: 兼容保留接口（计时已内置在 rtsp_thread，基于 HAL_GetTick）
-*    形    参: 无
-*    返 回 值: 无
-*********************************************************************************************************
-*/
-void rtsp_timer_function(void)
-{
 }
 
 /*
@@ -231,7 +222,7 @@ int8_t rtsp_connect_server(uint8_t ip[4], int port)
     if (ret != 0) {
         rtsp_close_sock();
     } else if (RTSP_DEBUG) {
-        printf("rtsp %u.%u.%u.%u:%d connected\n", ip[0], ip[1], ip[2], ip[3], port);
+        ESP_LOGI(TAG, "rtsp %u.%u.%u.%u:%d connected", ip[0], ip[1], ip[2], ip[3], port);
     }
     return ret;
 }

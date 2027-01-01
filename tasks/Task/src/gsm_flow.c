@@ -9,6 +9,7 @@
 *                                      GPRS_COMM_STATUS_E / gprs_status_t / gprs_log_t
 *        V1.1    2026-12-28   --       步骤 9/10 名称改为 CGACT? / CGACT=1,1（OneMO ML353 无 MIPCALL）
 *        V1.2    2026-12-29   --       步骤 15/16 名称由 MIPOPEN/MIPSEND 改为 PPP 拨号与 Socket 收发（改走 PPP 方案）
+*        V1.3    2026-12-30   --       步骤 15/16 名称改为 RNDIS 拨号与 Socket 收发（数据面改为 USB RNDIS）
 *    Copyright (C), 2026-2026, 蜂鸟 www.flybee.com
 *********************************************************************************************************
 */
@@ -30,8 +31,8 @@ static const char *const s_step_names[GSM_FLOW_STEP_COUNT] = {
     "查询模块型号 (CGMM)",
     "查询模块 IMEI (CGSN)",
     "查询信号强度 (CSQ)",
-    "平台 TCP 连接 (PPP/Socket)",
-    "平台数据收发 (PPP Socket)",
+    "平台 TCP 连接 (RNDIS/Socket)",
+    "平台数据收发 (RNDIS Socket)",
     "断链与复位处理",
     "模组初始化完成 (READY)"
 };

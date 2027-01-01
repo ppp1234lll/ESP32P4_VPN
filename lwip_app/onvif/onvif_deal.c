@@ -12,9 +12,12 @@
 *********************************************************************************************************
 */
 #include "main.h"
+#include "esp_log.h"
 #include "onvif_deal.h"
 #include "onvif_agree.h"
 #include "onvif_digest.h"
+
+static const char *TAG = "onvif_deal";
 
 #define ONVIF_DEBUG     0
 
@@ -84,7 +87,7 @@ int ONVIF_IPC_ChkData_FUN(char *data)
     if (str == NULL) {
         char buf[100] = {0};
         Get_Str_Between(data, buf, "<env:Text xml:lang=\"en\">", "</env:Text>", sizeof(buf));
-        if (ONVIF_DEBUG && buf[0]) printf("ONVIF fault: %s\n", buf);
+        if (ONVIF_DEBUG && buf[0]) ESP_LOGI(TAG, "ONVIF fault: %s", buf);
         return -1;
     }
     return 0;

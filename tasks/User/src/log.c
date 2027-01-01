@@ -10,11 +10,108 @@
 *        V1.1    2026-12-26   --       日志路径拼接与元数据长度限制修复，适配 /logs FATFS 存储
 *        V1.2   2026-12-26   --       头文件引用统一：汇总头改引 main.h、功能开关引 config.h（删除重复的
 *                                     app_biz.h/appconfig.h）
+*        V1.3    2026-12-31   --       移除 tasks/lfs 兼容层：直接用 POSIX/VFS 访问 /logs FATFS（路径改为 /logs/log/...），
+*                                     log_init_function 内直接挂载 FATFS，不再依赖 LittleFS 风格接口
+*        V1.4    2026-12-31   --       用 strftime 按 14 位固定格式输出日志时间，检查格式化结果
 *    Copyright (C), 2026-2026, 蜂鸟 www.flybee.com
 *********************************************************************************************************
 */
 #include "main.h"
+#include "esp_log.h"
+#include "esp_vfs_fat.h"
 #include "log.h"
+
+static const char *TAG = "log";
+
+#define LOG_FATFS_MOUNT_POINT   "/logs"
+
+static wl_handle_t s_log_wl_handle = WL_INVALID_HANDLE;
+static bool s_log_fs_mounted = false;
+
+/*
+*********************************************************************************************************
+*    函 数 名: log_fs_mount
+*    功能说明: 挂载 flash 分区 "logs" 到 /logs（FATFS，wear leveling），并创建日志目录
+*    形    参: 无
+*    返 回 值: 无
+*********************************************************************************************************
+*/
+static void log_fs_mount(void)
+{
+    if (s_log_fs_mounted)
+    {
+        return;
+    }
+    esp_vfs_fat_mount_config_t cfg = {
+        .format_if_mount_failed = true,
+        .max_files = 8,
+        .allocation_unit_size = 4096,
+    };
+    esp_err_t ret = esp_vfs_fat_spiflash_mount_rw_wl(LOG_FATFS_MOUNT_POINT, "logs", &cfg, &s_log_wl_handle);
+    if (ret != ESP_OK)
+    {
+        ESP_LOGE(TAG, "FATFS mount /logs failed: %s", esp_err_to_name(ret));
+        return;
+    }
+    s_log_fs_mounted = true;
+    (void)mkdir(LOG_ROOT_DIR, 0777);
+    (void)mkdir(LOG_CURRENT_DIR, 0777);
+    (void)mkdir(LOG_PENDING_DIR, 0777);
+    ESP_LOGI(TAG, "FATFS mounted at /logs");
+}
+
+/* 打开文件：成功返回 0 并输出 fd，失败返回 -1 */
+static int log_fd_open(int *fd, const char *path, int flags)
+{
+    if (fd == NULL || path == NULL)
+    {
+        return -1;
+    }
+    *fd = open(path, flags, 0666);
+    return (*fd < 0) ? -1 : 0;
+}
+
+/* 关闭 fd 并复位为 -1 */
+static int log_fd_close(int *fd)
+{
+    int ret;
+    if (fd == NULL || *fd < 0)
+    {
+        return -1;
+    }
+    ret = close(*fd);
+    *fd = -1;
+    return ret;
+}
+
+/* 写满指定字节数：成功返回写入字节数，失败返回 -1 */
+static int log_fd_write(int fd, const void *buf, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t written = 0;
+    if (fd < 0 || (buf == NULL && len > 0))
+    {
+        return -1;
+    }
+    while (written < len)
+    {
+        ssize_t n = write(fd, p + written, len - written);
+        if (n < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0)
+        {
+            break;
+        }
+        written += (size_t)n;
+    }
+    return (int)written;
+}
 
 typedef union
 {
@@ -258,10 +355,6 @@ static void log_get_time(log_time_info_t *time_info)
     rtc_get_time(&now);
     if (now.year < 2000) now.year = 2026;
 
-    snprintf(time_info->time_text, sizeof(time_info->time_text),
-             "%04d%02d%02d%02d%02d%02d",
-             now.year, now.month, now.day, now.hour, now.minute, now.second);
-
     tm_now.tm_year = now.year - 1900;
     tm_now.tm_mon = now.month - 1;
     tm_now.tm_mday = now.day;
@@ -270,6 +363,10 @@ static void log_get_time(log_time_info_t *time_info)
     tm_now.tm_sec = now.second;
     tm_now.tm_isdst = -1;
     epoch = mktime(&tm_now);
+    if (strftime(time_info->time_text, sizeof(time_info->time_text),
+                 "%Y%m%d%H%M%S", &tm_now) != 14u) {
+        time_info->time_text[0] = '\0';
+    }
     time_info->timestamp = (uint32_t)epoch;
 }
 
@@ -394,13 +491,8 @@ static void log_build_path(char *path, uint32_t size, const char *dir, const cha
 */
 static int log_path_exists(const char *path)
 {
-    struct lfs_info info;
-    int err = 0;
-
-    memset(&info, 0, sizeof(info));
-    err = lfs_stat(&g_lfs_t, path, &info);
-
-    return (err == 0);
+    struct stat st;
+    return (stat(path, &st) == 0) ? 1 : 0;
 }
 
 /*
@@ -413,35 +505,25 @@ static int log_path_exists(const char *path)
 */
 static int log_dir_has_files(const char *dir_path)
 {
-    lfs_dir_t dir;
-    struct lfs_info info;
-    int err = 0;
-
-    memset(&dir, 0, sizeof(dir));
-    memset(&info, 0, sizeof(info));
-
-    err = lfs_dir_open(&g_lfs_t, &dir, dir_path);
-    if (err != 0)
+    DIR *dir = opendir(dir_path);
+    if (dir == NULL)
     {
         return 0;
     }
-
     while (1)
     {
-        err = lfs_dir_read(&g_lfs_t, &dir, &info);
-        if (err <= 0)
+        struct dirent *ent = readdir(dir);
+        if (ent == NULL)
         {
             break;
         }
-
-        if ((strcmp(info.name, ".") != 0) && (strcmp(info.name, "..") != 0))
+        if ((strcmp(ent->d_name, ".") != 0) && (strcmp(ent->d_name, "..") != 0))
         {
-            (void)lfs_dir_close(&g_lfs_t, &dir);
+            closedir(dir);
             return 1;
         }
     }
-
-    (void)lfs_dir_close(&g_lfs_t, &dir);
+    closedir(dir);
     return 0;
 }
 
@@ -455,12 +537,9 @@ static int log_dir_has_files(const char *dir_path)
 */
 static void log_create_dir(const char *path)
 {
-    int err = 0;
-
-    err = lfs_mkdir(&g_lfs_t, path);
-    if ((err != 0) && (err != LFS_ERR_EXIST))
+    if (mkdir(path, 0777) != 0 && errno != EEXIST)
     {
-        DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"log mkdir fail: %s, err=%d\r\n", path, err);
+        ESP_LOGD(TAG,"log mkdir fail: %s, errno=%d\r\n", path, errno);
     }
 }
 
@@ -476,7 +555,7 @@ static void log_remove_file_if_exists(const char *path)
 {
     if (log_path_exists(path))
     {
-        (void)lfs_remove(&g_lfs_t, path);
+        (void)remove(path);
     }
 }
 
@@ -490,39 +569,30 @@ static void log_remove_file_if_exists(const char *path)
 */
 static void log_clear_dir_files(const char *dir_path)
 {
-    lfs_dir_t dir;
-    struct lfs_info info;
     char child_path[LOG_PATH_NAME_MAX] = {0};
-    int err = 0;
-
-    memset(&dir, 0, sizeof(dir));
-    memset(&info, 0, sizeof(info));
-
-    err = lfs_dir_open(&g_lfs_t, &dir, dir_path);
-    if (err != 0)
+    DIR *dir = opendir(dir_path);
+    if (dir == NULL)
     {
         return;
     }
 
     while (1)
     {
-        err = lfs_dir_read(&g_lfs_t, &dir, &info);
-        if (err <= 0)
+        struct dirent *ent = readdir(dir);
+        if (ent == NULL)
         {
             break;
         }
-
-        if ((strcmp(info.name, ".") == 0) || (strcmp(info.name, "..") == 0))
+        if ((strcmp(ent->d_name, ".") == 0) || (strcmp(ent->d_name, "..") == 0))
         {
             continue;
         }
-
         memset(child_path, 0, sizeof(child_path));
-        snprintf(child_path, sizeof(child_path), "%.40s/%.50s", dir_path, info.name);
-        (void)lfs_remove(&g_lfs_t, child_path);
+        snprintf(child_path, sizeof(child_path), "%.40s/%.50s", dir_path, ent->d_name);
+        (void)remove(child_path);
     }
 
-    (void)lfs_dir_close(&g_lfs_t, &dir);
+    closedir(dir);
 }
 
 /*
@@ -535,15 +605,12 @@ static void log_clear_dir_files(const char *dir_path)
 */
 static int log_create_empty_file(const char *path)
 {
-    lfs_file_t lfs_fp = {0};
-    int err = 0;
-
-    err = lfs_file_open(&g_lfs_t, &lfs_fp, path, LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC);
+    int log_fd = -1;
+    int err = log_fd_open(&log_fd, path, O_WRONLY | O_CREAT | O_TRUNC);
     if (err == 0)
     {
-        err = lfs_file_close(&g_lfs_t, &lfs_fp);
+        err = log_fd_close(&log_fd);
     }
-
     return err;
 }
 
@@ -608,23 +675,23 @@ static int log_current_meta_ready(void)
 */
 static int log_meta_save(const char *path, const log_batch_meta_t *meta)
 {
-    lfs_file_t lfs_fp = {0};
+    int log_fd = -1;
     int err = 0;
 
-    err = lfs_file_open(&g_lfs_t, &lfs_fp, path, LFS_O_WRONLY | LFS_O_CREAT | LFS_O_TRUNC);
+    err = log_fd_open(&log_fd, path, O_WRONLY | O_CREAT | O_TRUNC);
     if (err != 0)
     {
         return LOG_ERR_FS;
     }
 
-    err = lfs_file_write(&g_lfs_t, &lfs_fp, meta, sizeof(log_batch_meta_t));
+    err = log_fd_write(log_fd, meta, sizeof(log_batch_meta_t));
     if (err == (int)sizeof(log_batch_meta_t))
     {
-        err = lfs_file_close(&g_lfs_t, &lfs_fp);
+        err = log_fd_close(&log_fd);
         return err;
     }
 
-    (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+    (void)log_fd_close(&log_fd);
     return LOG_ERR_FS;
 }
 
@@ -638,19 +705,19 @@ static int log_meta_save(const char *path, const log_batch_meta_t *meta)
 */
 static int log_meta_load(const char *path, log_batch_meta_t *meta)
 {
-    lfs_file_t lfs_fp = {0};
+    int log_fd = -1;
     int err = 0;
 
     memset(meta, 0, sizeof(log_batch_meta_t));
 
-    err = lfs_file_open(&g_lfs_t, &lfs_fp, path, LFS_O_RDONLY);
+    err = log_fd_open(&log_fd, path, O_RDONLY);
     if (err != 0)
     {
         return LOG_ERR_FS;
     }
 
-    err = lfs_file_read(&g_lfs_t, &lfs_fp, meta, sizeof(log_batch_meta_t));
-    (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+    err = read(log_fd, meta, sizeof(log_batch_meta_t));
+    (void)log_fd_close(&log_fd);
     if ((err != (int)sizeof(log_batch_meta_t)) || !log_meta_valid(meta))
     {
         memset(meta, 0, sizeof(log_batch_meta_t));
@@ -717,7 +784,7 @@ static int log_prepare_pending_upload_names(void)
     log_build_path(old_path, sizeof(old_path), LOG_PENDING_DIR, s_pending_meta.log_file);
     log_build_path(new_path, sizeof(new_path), LOG_PENDING_DIR, new_name);
 
-    err = lfs_rename(&g_lfs_t, old_path, new_path);
+    err = rename(old_path, new_path);
     if (err != 0)
     {
         return LOG_ERR_FS;
@@ -728,7 +795,7 @@ static int log_prepare_pending_upload_names(void)
     err = log_meta_update_pending();
     if (err != 0)
     {
-        (void)lfs_rename(&g_lfs_t, new_path, old_path);
+        (void)rename(new_path, old_path);
         snprintf(s_pending_meta.log_file, sizeof(s_pending_meta.log_file), "%s", LOG_CURRENT_LOG_FILE_NAME);
         return LOG_ERR_FS;
     }
@@ -746,7 +813,7 @@ static int log_prepare_pending_upload_names(void)
 */
 static int log_append_catalog_item(const char *file_path, const log_catalog_item_t *item)
 {
-    lfs_file_t lfs_fp = {0};
+    int log_fd = -1;
     int err = 0;
 
     if ((file_path == NULL) || (item == NULL))
@@ -754,20 +821,20 @@ static int log_append_catalog_item(const char *file_path, const log_catalog_item
         return LOG_ERR_INVALID_PARAM;
     }
 
-    err = lfs_file_open(&g_lfs_t, &lfs_fp, file_path, LFS_O_WRONLY | LFS_O_CREAT | LFS_O_APPEND);
+    err = log_fd_open(&log_fd, file_path, O_WRONLY | O_CREAT | O_APPEND);
     if (err != 0)
     {
         return LOG_ERR_FS;
     }
 
-    err = lfs_file_write(&g_lfs_t, &lfs_fp, item, sizeof(log_catalog_item_t));
+    err = log_fd_write(log_fd, item, sizeof(log_catalog_item_t));
     if (err != (int)sizeof(log_catalog_item_t))
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_APPEND;
     }
 
-    err = lfs_file_close(&g_lfs_t, &lfs_fp);
+    err = log_fd_close(&log_fd);
     if (err != 0)
     {
         return LOG_ERR_FS;
@@ -786,8 +853,8 @@ static int log_append_catalog_item(const char *file_path, const log_catalog_item
 */
 static int log_truncate_file_to_offset(const char *file_path, uint32_t offset)
 {
-    lfs_file_t lfs_fp = {0};
-    lfs_soff_t pos = 0;
+    int log_fd = -1;
+    off_t pos = 0;
     int err = 0;
 
     if (file_path == NULL)
@@ -795,27 +862,27 @@ static int log_truncate_file_to_offset(const char *file_path, uint32_t offset)
         return LOG_ERR_INVALID_PARAM;
     }
 
-    err = lfs_file_open(&g_lfs_t, &lfs_fp, file_path, LFS_O_WRONLY);
+    err = log_fd_open(&log_fd, file_path, O_WRONLY);
     if (err != 0)
     {
         return LOG_ERR_FS;
     }
 
-    pos = lfs_file_seek(&g_lfs_t, &lfs_fp, (lfs_soff_t)offset, LFS_SEEK_SET);
+    pos = lseek(log_fd, (off_t)offset, SEEK_SET);
     if (pos < 0)
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_FS;
     }
 
-    err = lfs_file_truncate(&g_lfs_t, &lfs_fp, (lfs_off_t)offset);
+    err = ftruncate(log_fd, (off_t)offset);
     if (err != 0)
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_FS;
     }
 
-    err = lfs_file_close(&g_lfs_t, &lfs_fp);
+    err = log_fd_close(&log_fd);
     if (err != 0)
     {
         return LOG_ERR_FS;
@@ -834,8 +901,8 @@ static int log_truncate_file_to_offset(const char *file_path, uint32_t offset)
 */
 static int log_get_file_size(const char *file_path, uint32_t *file_size)
 {
-    lfs_file_t lfs_fp = {0};
-    lfs_soff_t pos = 0;
+    int log_fd = -1;
+    off_t pos = 0;
     int err = 0;
 
     if ((file_path == NULL) || (file_size == NULL))
@@ -849,14 +916,14 @@ static int log_get_file_size(const char *file_path, uint32_t *file_size)
         return LOG_OK;
     }
 
-    err = lfs_file_open(&g_lfs_t, &lfs_fp, file_path, LFS_O_RDONLY);
+    err = log_fd_open(&log_fd, file_path, O_RDONLY);
     if (err != 0)
     {
         return LOG_ERR_FS;
     }
 
-    pos = lfs_file_seek(&g_lfs_t, &lfs_fp, 0, LFS_SEEK_END);
-    (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+    pos = lseek(log_fd, 0, SEEK_END);
+    (void)log_fd_close(&log_fd);
     if (pos < 0)
     {
         return LOG_ERR_FS;
@@ -878,9 +945,9 @@ static int log_validate_record_item(const char *file_path,
                                     const log_catalog_item_t *item,
                                     uint32_t *record_end)
 {
-    lfs_file_t lfs_fp = {0};
+    int log_fd = -1;
     log_record_header_t header;
-    lfs_soff_t pos = 0;
+    off_t pos = 0;
     uint32_t payload_checksum = 0;
     uint16_t remain_len = 0;
     uint16_t read_len = 0;
@@ -891,24 +958,24 @@ static int log_validate_record_item(const char *file_path,
         return LOG_ERR_INVALID_PARAM;
     }
 
-    err = lfs_file_open(&g_lfs_t, &lfs_fp, file_path, LFS_O_RDONLY);
+    err = log_fd_open(&log_fd, file_path, O_RDONLY);
     if (err != 0)
     {
         return LOG_ERR_FS;
     }
 
-    pos = lfs_file_seek(&g_lfs_t, &lfs_fp, (lfs_soff_t)item->record_offset, LFS_SEEK_SET);
+    pos = lseek(log_fd, (off_t)item->record_offset, SEEK_SET);
     if (pos < 0)
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_FS;
     }
 
     memset(&header, 0, sizeof(header));
-    err = lfs_file_read(&g_lfs_t, &lfs_fp, &header, sizeof(header));
+    err = read(log_fd, &header, sizeof(header));
     if (err != (int)sizeof(header))
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_FS;
     }
 
@@ -917,7 +984,7 @@ static int log_validate_record_item(const char *file_path,
         (header.timestamp != item->timestamp) ||
         (header.payload_len != item->payload_len))
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_FS;
     }
 
@@ -925,10 +992,10 @@ static int log_validate_record_item(const char *file_path,
     while (remain_len > 0U)
     {
         read_len = (remain_len > LOG_QUERY_PAYLOAD_MAX) ? LOG_QUERY_PAYLOAD_MAX : remain_len;
-        err = lfs_file_read(&g_lfs_t, &lfs_fp, s_query_payload_buf, read_len);
+        err = read(log_fd, s_query_payload_buf, read_len);
         if (err != read_len)
         {
-            (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+            (void)log_fd_close(&log_fd);
             return LOG_ERR_FS;
         }
 
@@ -939,12 +1006,12 @@ static int log_validate_record_item(const char *file_path,
     if ((log_simple_checksum((const uint8_t *)&header,
                              (uint16_t)offsetof(log_record_header_t, checksum)) ^ payload_checksum) != header.checksum)
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_FS;
     }
 
     *record_end = item->record_offset + (uint32_t)sizeof(log_record_header_t) + (uint32_t)header.payload_len;
-    (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+    (void)log_fd_close(&log_fd);
     return LOG_OK;
 }
 
@@ -1006,7 +1073,7 @@ static int log_restore_create_info_from_meta_file(const char *path,
                                                   char *create_time,
                                                   uint32_t create_time_size)
 {
-    lfs_file_t lfs_fp = {0};
+    int log_fd = -1;
     log_batch_meta_t meta;
     int err = 0;
 
@@ -1016,14 +1083,14 @@ static int log_restore_create_info_from_meta_file(const char *path,
     }
 
     memset(&meta, 0, sizeof(meta));
-    err = lfs_file_open(&g_lfs_t, &lfs_fp, path, LFS_O_RDONLY);
+    err = log_fd_open(&log_fd, path, O_RDONLY);
     if (err != 0)
     {
         return 0;
     }
 
-    err = lfs_file_read(&g_lfs_t, &lfs_fp, &meta, sizeof(meta));
-    (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+    err = read(log_fd, &meta, sizeof(meta));
+    (void)log_fd_close(&log_fd);
     if (err != (int)sizeof(meta))
     {
         return 0;
@@ -1105,7 +1172,7 @@ static int log_restore_create_info_from_filename(const char *file_name,
 */
 static int log_rebuild_meta_from_catalog(log_batch_meta_t *meta, const char *dir_path)
 {
-    lfs_file_t lfs_fp = {0};
+    int log_fd = -1;
     log_catalog_item_t item;
     char log_path[LOG_PATH_NAME_MAX] = {0};
     char catalog_path[LOG_PATH_NAME_MAX] = {0};
@@ -1130,7 +1197,7 @@ static int log_rebuild_meta_from_catalog(log_batch_meta_t *meta, const char *dir
 
     if (log_path_exists(catalog_path) != 0)
     {
-        err = lfs_file_open(&g_lfs_t, &lfs_fp, catalog_path, LFS_O_RDONLY);
+        err = log_fd_open(&log_fd, catalog_path, O_RDONLY);
         if (err != 0)
         {
             return LOG_ERR_FS;
@@ -1139,7 +1206,7 @@ static int log_rebuild_meta_from_catalog(log_batch_meta_t *meta, const char *dir
         while (1)
         {
             memset(&item, 0, sizeof(item));
-            err = lfs_file_read(&g_lfs_t, &lfs_fp, &item, sizeof(item));
+            err = read(log_fd, &item, sizeof(item));
             if (err == 0)
             {
                 err = LOG_OK;
@@ -1173,11 +1240,11 @@ static int log_rebuild_meta_from_catalog(log_batch_meta_t *meta, const char *dir
             /* 异常恢复时可能要逐条校验数千条记录，定期喂狗避免看门狗复位 */
             if ((meta->total_count & 63U) == 0U)
             {
-                FeedFwdgt();
+                wdt_feed();
             }
         }
 
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
 
         /* 目录长度已一致时不再做无谓的截断写(会触发 littlefs COW 搬块) */
         if (log_get_file_size(catalog_path, &file_size) != 0)
@@ -1289,7 +1356,7 @@ static int log_current_consistency_fast_check(void)
     char log_path[LOG_PATH_NAME_MAX] = {0};
     char catalog_path[LOG_PATH_NAME_MAX] = {0};
     log_catalog_item_t last_item;
-    lfs_file_t lfs_fp = {0};
+    int log_fd = -1;
     uint32_t catalog_size = 0U;
     uint32_t file_size = 0U;
     uint32_t expect_file_size = 0U;
@@ -1317,17 +1384,17 @@ static int log_current_consistency_fast_check(void)
 
     last_offset = (s_current_meta.total_count - 1U) * (uint32_t)sizeof(log_catalog_item_t);
     memset(&last_item, 0, sizeof(last_item));
-    err = lfs_file_open(&g_lfs_t, &lfs_fp, catalog_path, LFS_O_RDONLY);
+    err = log_fd_open(&log_fd, catalog_path, O_RDONLY);
     if (err != 0)
     {
         return 0;
     }
-    err = lfs_file_seek(&g_lfs_t, &lfs_fp, (lfs_soff_t)last_offset, LFS_SEEK_SET);
+    err = lseek(log_fd, (off_t)last_offset, SEEK_SET);
     if (err >= 0)
     {
-        err = lfs_file_read(&g_lfs_t, &lfs_fp, &last_item, sizeof(last_item));
+        err = read(log_fd, &last_item, sizeof(last_item));
     }
-    (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+    (void)log_fd_close(&log_fd);
 
     if ((err != (int)sizeof(last_item)) || (log_catalog_item_valid(&last_item) == 0))
     {
@@ -1434,8 +1501,6 @@ static int log_create_current_batch(void)
 */
 static int log_recover_current_to_pending(void)
 {
-    lfs_dir_t dir;
-    struct lfs_info info;
     char current_path[LOG_PATH_NAME_MAX] = {0};
     char pending_path[LOG_PATH_NAME_MAX] = {0};
     log_time_info_t time_info;
@@ -1455,35 +1520,33 @@ static int log_recover_current_to_pending(void)
     log_clear_dir_files(LOG_PENDING_DIR);
     memset(&s_pending_meta, 0, sizeof(s_pending_meta));
 
-    memset(&dir, 0, sizeof(dir));
-    memset(&info, 0, sizeof(info));
-    err = lfs_dir_open(&g_lfs_t, &dir, LOG_CURRENT_DIR);
-    if (err != 0)
+    DIR *dir = opendir(LOG_CURRENT_DIR);
+    if (dir == NULL)
     {
         return LOG_ERR_RECOVER;
     }
 
     while (1)
     {
-        err = lfs_dir_read(&g_lfs_t, &dir, &info);
-        if (err <= 0)
+        struct dirent *ent = readdir(dir);
+        if (ent == NULL)
         {
             break;
         }
 
-        if ((strcmp(info.name, ".") == 0) || (strcmp(info.name, "..") == 0) ||
-            (strcmp(info.name, "batch.meta") == 0) ||
-            (strcmp(info.name, LOG_CATALOG_FILE_NAME) == 0))
+        if ((strcmp(ent->d_name, ".") == 0) || (strcmp(ent->d_name, "..") == 0) ||
+            (strcmp(ent->d_name, "batch.meta") == 0) ||
+            (strcmp(ent->d_name, LOG_CATALOG_FILE_NAME) == 0))
         {
             continue;
         }
 
-        if (log_is_current_log_name(info.name) || log_is_upload_log_name(info.name))
+        if (log_is_current_log_name(ent->d_name) || log_is_upload_log_name(ent->d_name))
         {
-            snprintf(s_pending_meta.log_file, sizeof(s_pending_meta.log_file), "%.63s", info.name);
+            snprintf(s_pending_meta.log_file, sizeof(s_pending_meta.log_file), "%.63s", ent->d_name);
         }
     }
-    (void)lfs_dir_close(&g_lfs_t, &dir);
+    closedir(dir);
 
     if (s_pending_meta.log_file[0] == '\0')
     {
@@ -1514,7 +1577,7 @@ static int log_recover_current_to_pending(void)
     {
         log_build_path(current_path, sizeof(current_path), LOG_CURRENT_DIR, s_pending_meta.log_file);
         log_build_path(pending_path, sizeof(pending_path), LOG_PENDING_DIR, s_pending_meta.log_file);
-        if (lfs_rename(&g_lfs_t, current_path, pending_path) != 0)
+        if (rename(current_path, pending_path) != 0)
         {
             return LOG_ERR_RECOVER;
         }
@@ -1524,7 +1587,7 @@ static int log_recover_current_to_pending(void)
     log_build_path(pending_path, sizeof(pending_path), LOG_PENDING_DIR, LOG_CATALOG_FILE_NAME);
     if (log_path_exists(current_path) != 0)
     {
-        if (lfs_rename(&g_lfs_t, current_path, pending_path) != 0)
+        if (rename(current_path, pending_path) != 0)
         {
             return LOG_ERR_RECOVER;
         }
@@ -1565,9 +1628,9 @@ static int log_append_record(const char *file_path,
     log_time_info_t time_info;
     log_record_header_t header;
     log_catalog_item_t catalog_item;
-    lfs_file_t lfs_fp = {0};
+    int log_fd = -1;
     char catalog_path[LOG_PATH_NAME_MAX] = {0};
-    lfs_soff_t record_offset = 0;
+    off_t record_offset = 0;
     uint16_t stored_len = 0U;
     int prefix_len = 0;
     int err = 0;
@@ -1607,34 +1670,34 @@ static int log_append_record(const char *file_path,
     header.payload_len = stored_len;
     header.checksum = log_record_checksum_calc(&header, s_query_payload_buf);
 
-    err = lfs_file_open(&g_lfs_t, &lfs_fp, file_path, LFS_O_WRONLY | LFS_O_CREAT);
+    err = log_fd_open(&log_fd, file_path, O_WRONLY | O_CREAT);
     if (err != 0)
     {
         return LOG_ERR_FS;
     }
 
-    record_offset = lfs_file_seek(&g_lfs_t, &lfs_fp, 0, LFS_SEEK_END);
+    record_offset = lseek(log_fd, 0, SEEK_END);
     if (record_offset < 0)
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_FS;
     }
 
-    err = lfs_file_write(&g_lfs_t, &lfs_fp, &header, sizeof(header));
+    err = log_fd_write(log_fd, &header, sizeof(header));
     if (err != (int)sizeof(header))
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_APPEND;
     }
 
-    err = lfs_file_write(&g_lfs_t, &lfs_fp, s_query_payload_buf, stored_len);
+    err = log_fd_write(log_fd, s_query_payload_buf, stored_len);
     if (err != (int)stored_len)
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_APPEND;
     }
 
-    err = lfs_file_close(&g_lfs_t, &lfs_fp);
+    err = log_fd_close(&log_fd);
     if (err != 0)
     {
         return LOG_ERR_FS;
@@ -1708,10 +1771,10 @@ static int log_query_record_by_catalog(const log_batch_meta_t *meta,
                                        log_query_callback_t callback,
                                        void *user_arg)
 {
-    lfs_file_t lfs_fp = {0};
+    int log_fd = -1;
     log_record_header_t header;
     char file_path[LOG_PATH_NAME_MAX] = {0};
-    lfs_soff_t pos = 0;
+    off_t pos = 0;
     int err = 0;
 
     if ((meta == NULL) || (dir_path == NULL) || (item == NULL) || (callback == NULL))
@@ -1726,24 +1789,24 @@ static int log_query_record_by_catalog(const log_batch_meta_t *meta,
 
     log_build_path(file_path, sizeof(file_path), dir_path, meta->log_file);
 
-    err = lfs_file_open(&g_lfs_t, &lfs_fp, file_path, LFS_O_RDONLY);
+    err = log_fd_open(&log_fd, file_path, O_RDONLY);
     if (err != 0)
     {
         return LOG_ERR_FS;
     }
 
-    pos = lfs_file_seek(&g_lfs_t, &lfs_fp, (lfs_soff_t)item->record_offset, LFS_SEEK_SET);
+    pos = lseek(log_fd, (off_t)item->record_offset, SEEK_SET);
     if (pos < 0)
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_FS;
     }
 
     memset(&header, 0, sizeof(header));
-    err = lfs_file_read(&g_lfs_t, &lfs_fp, &header, sizeof(header));
+    err = read(log_fd, &header, sizeof(header));
     if (err != (int)sizeof(header))
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_FS;
     }
 
@@ -1752,16 +1815,16 @@ static int log_query_record_by_catalog(const log_batch_meta_t *meta,
         (header.timestamp != item->timestamp) ||
         (header.payload_len != item->payload_len))
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_FS;
     }
 
     if (header.payload_len > 0U)
     {
-        err = lfs_file_read(&g_lfs_t, &lfs_fp, s_query_payload_buf, header.payload_len);
+        err = read(log_fd, s_query_payload_buf, header.payload_len);
         if (err != header.payload_len)
         {
-            (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+            (void)log_fd_close(&log_fd);
             return LOG_ERR_FS;
         }
     }
@@ -1769,12 +1832,12 @@ static int log_query_record_by_catalog(const log_batch_meta_t *meta,
     if (header.checksum != log_record_checksum_calc(&header,
                                                     (header.payload_len > 0U) ? s_query_payload_buf : NULL))
     {
-        (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+        (void)log_fd_close(&log_fd);
         return LOG_ERR_FS;
     }
 
     callback(&header, (header.payload_len > 0U) ? s_query_payload_buf : NULL, user_arg);
-    (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+    (void)log_fd_close(&log_fd);
 
     return LOG_OK;
 }
@@ -1794,7 +1857,7 @@ static int log_query_batch_by_time(const log_batch_meta_t *meta,
                                    log_query_callback_t callback,
                                    void *user_arg)
 {
-    lfs_file_t lfs_fp = {0};
+    int log_fd = -1;
     log_catalog_item_t item;
     char file_path[LOG_PATH_NAME_MAX] = {0};
     int err = 0;
@@ -1815,7 +1878,7 @@ static int log_query_batch_by_time(const log_batch_meta_t *meta,
         return LOG_OK;
     }
 
-    err = lfs_file_open(&g_lfs_t, &lfs_fp, file_path, LFS_O_RDONLY);
+    err = log_fd_open(&log_fd, file_path, O_RDONLY);
     if (err != 0)
     {
         return LOG_ERR_FS;
@@ -1824,7 +1887,7 @@ static int log_query_batch_by_time(const log_batch_meta_t *meta,
     while (1)
     {
         memset(&item, 0, sizeof(item));
-        err = lfs_file_read(&g_lfs_t, &lfs_fp, &item, sizeof(item));
+        err = read(log_fd, &item, sizeof(item));
         if (err == 0)
         {
             err = LOG_OK;
@@ -1854,7 +1917,7 @@ static int log_query_batch_by_time(const log_batch_meta_t *meta,
         }
     }
 
-    (void)lfs_file_close(&g_lfs_t, &lfs_fp);
+    (void)log_fd_close(&log_fd);
     return err;
 }
 
@@ -1908,7 +1971,7 @@ static int log_switch_current_to_pending(void)
     log_build_path(pending_log, sizeof(pending_log), LOG_PENDING_DIR, s_current_meta.log_file);
     log_build_path(pending_catalog, sizeof(pending_catalog), LOG_PENDING_DIR, LOG_CATALOG_FILE_NAME);
 
-    err = lfs_rename(&g_lfs_t, current_log, pending_log);
+    err = rename(current_log, pending_log);
     if (err != 0)
     {
         s_current_meta.status = LOG_BATCH_STATUS_WRITING;
@@ -1916,20 +1979,20 @@ static int log_switch_current_to_pending(void)
         return LOG_ERR_ROTATE;
     }
 
-    err = lfs_rename(&g_lfs_t, current_catalog, pending_catalog);
+    err = rename(current_catalog, pending_catalog);
     if (err != 0)
     {
-        (void)lfs_rename(&g_lfs_t, pending_log, current_log);
+        (void)rename(pending_log, current_log);
         s_current_meta.status = LOG_BATCH_STATUS_WRITING;
         (void)log_meta_update_current();
         return LOG_ERR_ROTATE;
     }
 
-    err = lfs_rename(&g_lfs_t, LOG_CURRENT_META_FILE, LOG_PENDING_META_FILE);
+    err = rename(LOG_CURRENT_META_FILE, LOG_PENDING_META_FILE);
     if (err != 0)
     {
-        (void)lfs_rename(&g_lfs_t, pending_catalog, current_catalog);
-        (void)lfs_rename(&g_lfs_t, pending_log, current_log);
+        (void)rename(pending_catalog, current_catalog);
+        (void)rename(pending_log, current_log);
         s_current_meta.status = LOG_BATCH_STATUS_WRITING;
         (void)log_meta_update_current();
         return LOG_ERR_ROTATE;
@@ -1988,7 +2051,7 @@ static int log_do_init(void)
 {
     int err = 0;
 
-    printf("[log] %lu ms: do_init begin\r\n", (unsigned long)HAL_GetTick());
+    ESP_LOGI(TAG, "[log] %lu ms: do_init begin", (unsigned long)(uint32_t)(esp_timer_get_time() / 1000));
 
     if (log_mutex_init() != 0)
     {
@@ -2009,8 +2072,8 @@ static int log_do_init(void)
     }
 
     err = log_meta_load(LOG_CURRENT_META_FILE, &s_current_meta);
-    printf("[log] %lu ms: meta loaded (pending=%d, current_count=%lu)\r\n",
-           (unsigned long)HAL_GetTick(), (int)s_pending_valid,
+    ESP_LOGI(TAG, "[log] %lu ms: meta loaded (pending=%d, current_count=%lu)",
+           (unsigned long)(uint32_t)(esp_timer_get_time() / 1000), (int)s_pending_valid,
            (unsigned long)s_current_meta.total_count);
     if (err != 0)
     {
@@ -2055,7 +2118,7 @@ static int log_do_init(void)
         /* 正常启动时目录/日志文件与 batch.meta 自洽，用快检跳过全量重扫 catalog */
         if (log_current_consistency_fast_check() == 0)
         {
-            printf("[log] %lu ms: full recover begin\r\n", (unsigned long)HAL_GetTick());
+            ESP_LOGI(TAG, "[log] %lu ms: full recover begin", (unsigned long)(uint32_t)(esp_timer_get_time() / 1000));
             err = log_recover_current_consistency();
             if (err != 0)
             {
@@ -2075,7 +2138,7 @@ static int log_do_init(void)
         }
     }
 
-    printf("[log] %lu ms: do_init done\r\n", (unsigned long)HAL_GetTick());
+    ESP_LOGI(TAG, "[log] %lu ms: do_init done", (unsigned long)(uint32_t)(esp_timer_get_time() / 1000));
     s_log_inited = 1U;
     return LOG_OK;
 }
@@ -2098,6 +2161,7 @@ int8_t log_init_function(void)
         return LOG_ERR_MUTEX;
     }
 
+    log_fs_mount();
     err = log_do_init();
     log_mutex_unlock();
 
@@ -2400,8 +2464,8 @@ typedef struct
 typedef struct
 {
     uint8_t opened;
-    lfs_file_t catalog_fp;
-    lfs_file_t log_fp;
+    int catalog_fp;
+    int log_fp;
     uint32_t payload_remain;
     uint32_t payload_off;
     uint8_t payload_buf[LOG_QUERY_PAYLOAD_MAX];
@@ -2451,7 +2515,7 @@ static int log_text_stream_load_next_payload(void)
     while (1)
     {
         memset(&item, 0, sizeof(item));
-        err = lfs_file_read(&g_lfs_t, &s_pending_text_stream.catalog_fp, &item, sizeof(item));
+        err = read(s_pending_text_stream.catalog_fp, &item, sizeof(item));
         if (err == 0)
         {
             return 0;
@@ -2472,14 +2536,14 @@ static int log_text_stream_load_next_payload(void)
             return LOG_ERR_DATA_TOO_LARGE;
         }
 
-        err = lfs_file_seek(&g_lfs_t, &s_pending_text_stream.log_fp, (lfs_soff_t)item.record_offset, LFS_SEEK_SET);
+        err = lseek(s_pending_text_stream.log_fp, (off_t)item.record_offset, SEEK_SET);
         if (err < 0)
         {
             return LOG_ERR_FS;
         }
 
         memset(&header, 0, sizeof(header));
-        err = lfs_file_read(&g_lfs_t, &s_pending_text_stream.log_fp, &header, sizeof(header));
+        err = read(s_pending_text_stream.log_fp, &header, sizeof(header));
         if (err != (int)sizeof(header))
         {
             return LOG_ERR_FS;
@@ -2495,8 +2559,7 @@ static int log_text_stream_load_next_payload(void)
 
         if (header.payload_len > 0U)
         {
-            err = lfs_file_read(&g_lfs_t, &s_pending_text_stream.log_fp,
-                                s_pending_text_stream.payload_buf, header.payload_len);
+            err = read(s_pending_text_stream.log_fp, s_pending_text_stream.payload_buf, header.payload_len);
             if (err != header.payload_len)
             {
                 return LOG_ERR_FS;
@@ -2526,11 +2589,13 @@ static void log_text_stream_reset(void)
 {
     if (s_pending_text_stream.opened != 0U)
     {
-        (void)lfs_file_close(&g_lfs_t, &s_pending_text_stream.catalog_fp);
-        (void)lfs_file_close(&g_lfs_t, &s_pending_text_stream.log_fp);
+        (void)log_fd_close(&s_pending_text_stream.catalog_fp);
+        (void)log_fd_close(&s_pending_text_stream.log_fp);
     }
 
     memset(&s_pending_text_stream, 0, sizeof(s_pending_text_stream));
+    s_pending_text_stream.catalog_fp = -1;
+    s_pending_text_stream.log_fp = -1;
 }
 
 /*
@@ -2613,18 +2678,17 @@ int8_t log_open_pending_text_stream(void)
     log_build_path(catalog_path, sizeof(catalog_path), LOG_PENDING_DIR, LOG_CATALOG_FILE_NAME);
     log_build_path(log_path, sizeof(log_path), LOG_PENDING_DIR, s_pending_meta.log_file);
 
-    err = lfs_file_open(&g_lfs_t, &s_pending_text_stream.catalog_fp, catalog_path, LFS_O_RDONLY);
+    err = log_fd_open(&s_pending_text_stream.catalog_fp, catalog_path, O_RDONLY);
     if (err != 0)
     {
         log_mutex_unlock();
         return LOG_ERR_FS;
     }
 
-    err = lfs_file_open(&g_lfs_t, &s_pending_text_stream.log_fp, log_path, LFS_O_RDONLY);
+    err = log_fd_open(&s_pending_text_stream.log_fp, log_path, O_RDONLY);
     if (err != 0)
     {
-        (void)lfs_file_close(&g_lfs_t, &s_pending_text_stream.catalog_fp);
-        memset(&s_pending_text_stream, 0, sizeof(s_pending_text_stream));
+        log_text_stream_reset();
         log_mutex_unlock();
         return LOG_ERR_FS;
     }
@@ -2833,7 +2897,7 @@ static void log_print_record_callback(const log_record_header_t *header,
         ctx->count++;
     }
 
-    DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] #%lu idx=%lu ts=%lu len=%u\r\n",
+    ESP_LOGD(TAG,"[log] #%lu idx=%lu ts=%lu len=%u\r\n",
             (unsigned long)((ctx != NULL) ? ctx->count : 0U),
             (unsigned long)header->index,
             (unsigned long)header->timestamp,
@@ -2844,19 +2908,19 @@ static void log_print_record_callback(const log_record_header_t *header,
         return;
     }
 
-    DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] hex:");
+    ESP_LOGD(TAG,"[log] hex:");
     for (i = 0; i < header->payload_len; i++)
     {
         if ((i % 16U) == 0U)
         {
-            DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"\r\n[log]      ");
+            ESP_LOGD(TAG,"\r\n[log]      ");
         }
 
-        DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"%02X ", payload[i]);
+        ESP_LOGD(TAG,"%02X ", payload[i]);
     }
-    DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"\r\n");
+    ESP_LOGD(TAG,"\r\n");
 
-    DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] txt: %.*s\r\n", (int)header->payload_len, (const char *)payload);
+    ESP_LOGD(TAG,"[log] txt: %.*s\r\n", (int)header->payload_len, (const char *)payload);
 }
 
 /*
@@ -2891,20 +2955,20 @@ int8_t log_print_meta_function(void)
     meta = &s_current_meta;
     if (log_meta_valid(meta) == 0)
     {
-        DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] current meta: invalid or empty\r\n");
+        ESP_LOGD(TAG,"[log] current meta: invalid or empty\r\n");
     }
     else
     {
-        DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] current meta:\r\n");
-        DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"  status=%u total=%lu next=%lu\r\n",
+        ESP_LOGD(TAG,"[log] current meta:\r\n");
+        ESP_LOGD(TAG,"  status=%u total=%lu next=%lu\r\n",
                meta->status,
                (unsigned long)meta->total_count,
                (unsigned long)meta->next_index);
-        DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"  create_ts=%lu last_ts=%lu create_time=%s\r\n",
+        ESP_LOGD(TAG,"  create_ts=%lu last_ts=%lu create_time=%s\r\n",
                (unsigned long)meta->create_timestamp,
                (unsigned long)meta->last_timestamp,
                meta->create_time);
-        DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"  log_file=%s\r\n", meta->log_file);
+        ESP_LOGD(TAG,"  log_file=%s\r\n", meta->log_file);
     }
 
     log_mutex_unlock();
@@ -2927,15 +2991,15 @@ int8_t log_print_pending_function(void)
     ret = log_get_pending_upload_function(&bundle);
     if (ret != LOG_OK)
     {
-        DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] pending: none (ret=%d)\r\n", ret);
+        ESP_LOGD(TAG,"[log] pending: none (ret=%d)\r\n", ret);
         return ret;
     }
 
-    DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] pending upload:\r\n");
-    DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"  total=%lu\r\n",
+    ESP_LOGD(TAG,"[log] pending upload:\r\n");
+    ESP_LOGD(TAG,"  total=%lu\r\n",
             (unsigned long)bundle.total_count);
-    DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"  log_file=%s\r\n", bundle.log_file);
-    DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"  log_file_name=%s\r\n", bundle.log_file_name);
+    ESP_LOGD(TAG,"  log_file=%s\r\n", bundle.log_file);
+    ESP_LOGD(TAG,"  log_file_name=%s\r\n", bundle.log_file_name);
 
     return LOG_OK;
 }
@@ -2959,7 +3023,7 @@ int8_t log_print_by_time_function(uint32_t start_timestamp, uint32_t end_timesta
         return LOG_ERR_INVALID_PARAM;
     }
 
-    DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] query range: %lu - %lu\r\n",
+    ESP_LOGD(TAG,"[log] query range: %lu - %lu\r\n",
            (unsigned long)start_timestamp,
            (unsigned long)end_timestamp);
 
@@ -2969,11 +3033,11 @@ int8_t log_print_by_time_function(uint32_t start_timestamp, uint32_t end_timesta
                                      &ctx);
     if (ret != LOG_OK)
     {
-        DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] query fail, ret=%d\r\n", ret);
+        ESP_LOGD(TAG,"[log] query fail, ret=%d\r\n", ret);
         return ret;
     }
 
-    DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] query done, count=%lu\r\n", (unsigned long)ctx.count);
+    ESP_LOGD(TAG,"[log] query done, count=%lu\r\n", (unsigned long)ctx.count);
     return LOG_OK;
 }
 
@@ -3004,7 +3068,7 @@ static void log_print_dir_indent(uint8_t depth)
 
     for (i = 0; i < depth; i++)
     {
-        DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"  ");
+        ESP_LOGD(TAG,"  ");
     }
 }
 
@@ -3019,63 +3083,52 @@ static void log_print_dir_indent(uint8_t depth)
 */
 static int8_t log_print_dir_recursive(const char *dir_path, uint8_t depth)
 {
-    lfs_dir_t dir;
-    struct lfs_info info;
     char child_path[LOG_PATH_NAME_MAX] = {0};
-    int err = 0;
-
-    memset(&dir, 0, sizeof(dir));
-    memset(&info, 0, sizeof(info));
-
-    err = lfs_dir_open(&g_lfs_t, &dir, dir_path);
-    if (err != 0)
+    DIR *dir = opendir(dir_path);
+    if (dir == NULL)
     {
         log_print_dir_indent(depth);
-        DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] open dir fail: %s, err=%d\r\n", dir_path, err);
+        ESP_LOGD(TAG,"[log] open dir fail: %s, errno=%d\r\n", dir_path, errno);
         return LOG_ERR_FS;
     }
 
     while (1)
     {
-        memset(&info, 0, sizeof(info));
-        err = lfs_dir_read(&g_lfs_t, &dir, &info);
-        if (err < 0)
-        {
-            (void)lfs_dir_close(&g_lfs_t, &dir);
-            log_print_dir_indent(depth);
-            DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] read dir fail: %s, err=%d\r\n", dir_path, err);
-            return LOG_ERR_FS;
-        }
-        if (err == 0)
+        struct dirent *ent = readdir(dir);
+        if (ent == NULL)
         {
             break;
         }
 
-        if ((strcmp(info.name, ".") == 0) || (strcmp(info.name, "..") == 0))
+        if ((strcmp(ent->d_name, ".") == 0) || (strcmp(ent->d_name, "..") == 0))
         {
             continue;
         }
 
         memset(child_path, 0, sizeof(child_path));
-        snprintf(child_path, sizeof(child_path), "%.40s/%.50s", dir_path, info.name);
+        snprintf(child_path, sizeof(child_path), "%.40s/%.50s", dir_path, ent->d_name);
+
+        struct stat st;
+        memset(&st, 0, sizeof(st));
+        (void)stat(child_path, &st);
 
         log_print_dir_indent(depth);
-        if (info.type == LFS_TYPE_DIR)
+        if (S_ISDIR(st.st_mode))
         {
-            DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[DIR ] %s\r\n", child_path);
+            ESP_LOGD(TAG,"[DIR ] %s\r\n", child_path);
             if (log_print_dir_recursive(child_path, (uint8_t)(depth + 1U)) != LOG_OK)
             {
-                (void)lfs_dir_close(&g_lfs_t, &dir);
+                closedir(dir);
                 return LOG_ERR_FS;
             }
         }
         else
         {
-            DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[FILE] %s size=%lu\r\n", child_path, (unsigned long)info.size);
+            ESP_LOGD(TAG,"[FILE] %s size=%lu\r\n", child_path, (unsigned long)st.st_size);
         }
     }
 
-    (void)lfs_dir_close(&g_lfs_t, &dir);
+    closedir(dir);
     return LOG_OK;
 }
 
@@ -3107,8 +3160,8 @@ int8_t log_print_dir_function(void)
         }
     }
 
-    DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[log] dir tree:\r\n");
-    DEBUG_ENABLE(DBG_LOG_DUMP_LOG,"[DIR ] %s\r\n", LOG_ROOT_DIR);
+    ESP_LOGD(TAG,"[log] dir tree:\r\n");
+    ESP_LOGD(TAG,"[DIR ] %s\r\n", LOG_ROOT_DIR);
     err = log_print_dir_recursive(LOG_ROOT_DIR, 1U);
 
     log_mutex_unlock();

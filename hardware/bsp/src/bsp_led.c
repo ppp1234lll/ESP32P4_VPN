@@ -11,12 +11,15 @@
 *********************************************************************************************************
 */
 #include "bsp_led.h"
+#include "esp_log.h"
 #include "driver/gpio.h"
 #include "esp_err.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
+
+static const char *TAG = "bsp_led";
 
 /*
 	1、指示灯（共阳，低电平点亮）：
@@ -204,6 +207,6 @@ void led_test(void)
         gpio_set_level(s_led_pin[i], stop);
     }
     taskEXIT_CRITICAL(&s_led_lock);
-    printf("LED: %s\r\n", stop ? "off" : "blinking, run led again to stop");
+    ESP_LOGI(TAG, "LED: %s", stop ? "off" : "blinking, run led again to stop");
 }
 /******************************************  (END OF FILE) **********************************************/

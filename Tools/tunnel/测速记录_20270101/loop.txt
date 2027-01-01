@@ -1,0 +1,79 @@
+---- C ----
+tunnel: state=CONNECTED streams=0 bytes=38 enable=1
+> tun tcp
+TCP t=30232 id=1 valid=1 cwnd=4411 wnd=29200 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=1
+PATH t=30232 app=0 zin=0 zout=0 comp_us=0 tx=31 ack=31 usb=4914 usb_us=2598 err=0 busy=0
+> tun signal
+SIGNAL +CESQ:99,99,255,255,12,40
+> tun ping
+PING replies=5/5 ms=33,20,29,43,19
+> tun lan 1 /static/js/public~d3fcabb2.js
+LAN bytes=1420071 conn_ms=3 first_ms=8 total_ms=220 kbps=51638
+> tun test 1
+I (36212) cam_tunnel: sid=0x8001 -> target 0 (127.0.0.1:80)
+WAN lanes=1 bytes=786432 setup_ms=208 total_ms=14421 kbps=436 loop_ms=14421 usb_bytes=849545 usb_ms=804 err=0 ack_ms=14421
+> tun tcp
+TCP t=50290 id=1 valid=1 cwnd=4421 wnd=29200 flight=0 free=63360 retry=0 rto=2000 ack_kib=0 q=0 lz=1
+PATH t=50290 app=0 zin=0 zout=0 comp_us=0 tx=41 ack=41 usb=856449 usb_us=807807 err=0 busy=0
+tunnel: state=CONNECTED streams=0 bytes=789409 enable=1
+---- D ----
+tunnel: state=CONNECTED streams=0 bytes=789409 enable=1
+> tun test 2
+I (63633) cam_tunnel: sid=0x8002 -> target 0 (127.0.0.1:80)
+I (63673) cam_tunnel: sid=0x8003 -> target 0 (127.0.0.1:80)
+I (63674) cam_tunnel: sid=0x8003 target 0 connected
+WAN lanes=2 bytes=786432 setup_ms=260 total_ms=12932 kbps=486 loop_ms=12932 usb_bytes=848538 usb_ms=653 err=0 ack_ms=12872,12932
+> tun test 4
+I (78433) cam_tunnel: sid=0x8004 -> target 0 (127.0.0.1:80)
+I (78473) cam_tunnel: sid=0x8005 -> target 0 (127.0.0.1:80)
+I (78513) cam_tunnel: sid=0x8006 -> target 0 (127.0.0.1:80)
+I (78554) cam_tunnel: sid=0x8007 -> target 0 (127.0.0.1:80)
+I (78555) cam_tunnel: sid=0x8007 target 0 connected
+I (79743) cam_tunnel: alive streams=4 bytes=1610160 | rx=1572KB(20KB/s) tx=0KB(0KB/s) peak=0KB/s | lz=1 in=0 out=0 raw=0 | heap=31478192
+WAN lanes=4 bytes=786432 setup_ms=338 total_ms=12767 kbps=492 loop_ms=12772 usb_bytes=849294 usb_ms=763 err=0 ack_ms=12752,12762,12767,12767
+> tun signal
+SIGNAL +CESQ:99,99,255,255,10,39
+> tun test 4
+I (93634) cam_tunnel: sid=0x8008 -> target 0 (127.0.0.1:80)
+I (93674) cam_tunnel: sid=0x8009 -> target 0 (127.0.0.1:80)
+I (93715) cam_tunnel: sid=0x800A -> target 0 (127.0.0.1:80)
+I (93754) cam_tunnel: sid=0x800B -> target 0 (127.0.0.1:80)
+WAN lanes=4 bytes=786432 setup_ms=335 total_ms=11155 kbps=564 loop_ms=11155 usb_bytes=849318 usb_ms=799 err=0 ack_ms=11115,11130,11130,11155
+> tun test 2
+I (106816) cam_tunnel: sid=0x800C -> target 0 (127.0.0.1:80)
+I (106817) cam_tunnel: sid=0x800C target 0 connected
+I (106858) cam_tunnel: sid=0x800D -> target 0 (127.0.0.1:80)
+WAN lanes=2 bytes=786432 setup_ms=334 total_ms=12066 kbps=521 loop_ms=12066 usb_bytes=849441 usb_ms=892 err=0 ack_ms=11981,12066
+> tun test 1
+I (121235) cam_tunnel: sid=0x800E -> target 0 (127.0.0.1:80)
+WAN lanes=1 bytes=786432 setup_ms=688 total_ms=15731 kbps=399 loop_ms=15736 usb_bytes=849737 usb_ms=817 err=0 ack_ms=15731
+> tun ping
+I (139746) cam_tunnel: alive streams=0 bytes=4736201 | rx=3052KB(50KB/s) tx=0KB(0KB/s) peak=0KB/s | lz=1 in=0 out=0 raw=0 | heap=31628276
+PING replies=5/5 ms=818,39,24,34,59
+> tun tcp
+TCP t=138495 id=1 valid=1 cwnd=4451 wnd=29200 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=1
+PATH t=138495 app=0 zin=0 zout=0 comp_us=0 tx=71 ack=71 usb=5109050 usb_us=4739862 err=0 busy=0
+tunnel: state=CONNECTED streams=0 bytes=4736201 enable=1
+---- E ----
+tunnel: state=CONNECTED streams=0 bytes=4736201 enable=1
+> tun test 2
+I (147413) cam_tunnel: sid=0x800F -> target 0 (127.0.0.1:80)
+I (147434) cam_tunnel: sid=0x8010 -> target 0 (127.0.0.1:80)
+WAN lanes=2 bytes=786432 setup_ms=356 total_ms=13422 kbps=468 loop_ms=22592 usb_bytes=851422 usb_ms=615 err=0 ack_ms=13337,13422
+> tun test 1
+I (171848) cam_tunnel: sid=0x8011 -> target 0 (127.0.0.1:80)
+WAN lanes=1 bytes=786432 setup_ms=208 total_ms=11679 kbps=538 loop_ms=11679 usb_bytes=845029 usb_ms=658 err=0 ack_ms=11679
+> tun test 4
+I (185559) cam_tunnel: sid=0x8012 -> target 0 (127.0.0.1:80)
+I (185633) cam_tunnel: sid=0x8013 -> target 0 (127.0.0.1:80)
+I (185672) cam_tunnel: sid=0x8014 -> target 0 (127.0.0.1:80)
+I (185777) cam_tunnel: sid=0x8015 -> target 0 (127.0.0.1:80)
+I (199751) cam_tunnel: alive streams=4 bytes=6929738 | rx=2142KB(35KB/s) tx=0KB(0KB/s) peak=0KB/s | lz=1 in=0 out=0 raw=0 | heap=31551584
+WAN lanes=4 bytes=786432 setup_ms=626 total_ms=17564 kbps=358 loop_ms=17569 usb_bytes=897947 usb_ms=594 err=0 ack_ms=17564,16415,16394,16415
+> tun ping
+PING replies=5/5 ms=39,29,26,49,65
+> tun signal
+SIGNAL +CESQ:99,99,255,255,7,38
+> tun lan 1 /static/js/public~d3fcabb2.js
+LAN bytes=1420071 conn_ms=3 first_ms=8 total_ms=247 kbps=45994
+tunnel: state=CONNECTED streams=0 bytes=7103675 enable=1

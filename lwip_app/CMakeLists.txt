@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
                         "ping/lwip_ping.c"
                         "tcp_client/tcp_client.c"
+                        "tcp_client/tunnel_diag.c"
                         "snmp_udp/snmp_udp.c"
                         "onvif/onvif.c"
                         "onvif/onvif_agree.c"
@@ -26,7 +27,7 @@ idf_component_register(
                         "rtsp_client"
                         "web_server"
                         "../main"
-    REQUIRES            bsp drivers tasks freertos lwip nvs_flash app_update mbedtls
+    REQUIRES            bsp drivers tasks freertos lwip nvs_flash app_update esp_app_format mbedtls
                         esp_timer esp_event esp_netif esp_eth esp_hw_support heap esp_http_server
                         spi_flash esp_driver_gpio esp_driver_uart fatfs vfs
     EMBED_FILES         "web_server/web/web_index.html"

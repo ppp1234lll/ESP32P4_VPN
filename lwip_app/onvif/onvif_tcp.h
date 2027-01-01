@@ -70,7 +70,7 @@ void onvif_tcp_request_reset(void);
 uint8_t onvif_tcp_get_state(void);
 uint8_t onvif_tcp_is_running(void);
 
-int     onvif_tcp_link_carema(int sockt, char *ip, int port);
+int     onvif_tcp_link_carema(char *ip, int port);
 int     tcp_http_test(int sockfd);
 void    onvif_get_ipc_ip_str(char *buff);
 void    set_ipc_device_cmd(uint8_t cmd);

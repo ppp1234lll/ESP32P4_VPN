@@ -15,8 +15,11 @@
 *    Copyright (C), 2026-2026, 蜂鸟 www.flybee.com
 *********************************************************************************************************
 */
+#include "esp_log.h"
 #include "main.h"
 #include "send.h"
+
+static const char *TAG = "send";
 
 /* TX 帧调试打印：1=把发出的 ASCII 报文打印到调试串口(USART5, 115200)；抓包结束后置 0 */
 #define SEND_DEBUG_FRAME    0
@@ -116,12 +119,12 @@ static void send_task(void *pv)
 
             /* ---- 阶段3：发送 ---- */
             g_sending       = msg;
-            msg->send_tick  = HAL_GetTick();
+            msg->send_tick  = (uint32_t)(esp_timer_get_time() / 1000);
             send_data_task_function(msg);
         }
 
         /* ---- 阶段4：等待发送结果 ---- */
-        elapsed    = HAL_GetTick() - g_sending->send_tick;
+        elapsed    = (uint32_t)(esp_timer_get_time() / 1000) - g_sending->send_tick;
         remain     = (elapsed < SEND_TIMEOUT_MS) ? (SEND_TIMEOUT_MS - elapsed) : 1;
         wait       = pdMS_TO_TICKS(remain);
         notify_val = 0;
@@ -192,7 +195,7 @@ void send_task_init(void)
                 (TaskHandle_t *)&g_send_task_handle);
     if (res != pdPASS)
     {
-        printf("send_task: xTaskCreate failed\n");
+        ESP_LOGI(TAG, "send_task: xTaskCreate failed");
         g_send_task_handle = NULL;
     }
 }
@@ -401,15 +404,17 @@ static void comm_log_tx_frame(send_msg_t *msg)
 
     if(msg->buf[0] == '#')
     {
-        printf("%.*s\r\n", (int)size, (char*)msg->buf);
+        ESP_LOGI(TAG, "%.*s", (int)size, (char*)msg->buf);
     }
     else
     {
+        char hex[COMM_LOG_HEX_MAX * 3 + 1];
+        int off = 0;
         for(i = 0; (i < size) && (i < COMM_LOG_HEX_MAX); i++)
         {
-            printf("%02X ", (unsigned)msg->buf[i]);
+            off += snprintf(hex + off, sizeof(hex) - off, "%02X ", (unsigned)msg->buf[i]);
         }
-        printf("\r\n");
+        ESP_LOGI(TAG, "%s", hex);
     }
 }
 #endif
@@ -428,7 +433,7 @@ static void send_data_task_function(send_msg_t *msg)
     /* 只打印 ASCII 报文('#' 开头)，二进制帧跳过，避免调试口输出乱码 */
     if((msg->size > 0) && (msg->buf[0] == '#'))
     {
-        printf("\r\n[TX %d] %s\r\n", (int)msg->size, (char*)msg->buf);
+        ESP_LOGI(TAG, "\r\n[TX %d] %s", (int)msg->size, (char*)msg->buf);
     }
 #endif
 #if (COMM_LOG_TX == 1)

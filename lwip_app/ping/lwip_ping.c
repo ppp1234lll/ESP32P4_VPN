@@ -7,6 +7,7 @@
 *    修改记录 :
 *        版本号   日期          作者     说明
 *        V1.0    2026-12-28   --       从 eth.c 拆出全部 Ping 检测代码到 LWIP/ping，eth.c 仅保留任务调度
+*        V1.1    2026-12-31   --       删除空壳函数 eth_ping_timer_function（周期调度本就由 eth_ping_detection_function 完成）
 *********************************************************************************************************
 */
 #include "main.h"
@@ -106,17 +107,6 @@ int8_t eth_ping_remote_ip_function(void)
 }
 
 /*******************************************************************************************************
-*    函 数 名: eth_ping_timer_function
-*    功能说明: eth_ping_timer_function（业务接口实现）
-*    形    参: 无
-*    返 回 值: void
-*******************************************************************************************************/
-void eth_ping_timer_function(void)
-{
-    /* 周期 Ping 调度由 eth_ping_detection_function 内部基于 HAL_GetTick 完成 */
-}
-
-/*******************************************************************************************************
 *    函 数 名: eth_ping_detection_function
 *    功能说明: eth_ping_detection_function（业务接口实现）
 *    形    参: 无
@@ -129,8 +119,8 @@ void eth_ping_detection_function(void)
     uint32_t interval = app_get_next_ping_time();
 
     if (interval < 5000U) interval = 5000U;
-    if ((HAL_GetTick() - last_ping_ms) < interval) return;
-    last_ping_ms = HAL_GetTick();
+    if (((uint32_t)(esp_timer_get_time() / 1000) - last_ping_ms) < interval) return;
+    last_ping_ms = (uint32_t)(esp_timer_get_time() / 1000);
 
     if (local == NULL) return;
     if (!lwip_ping_link_up() || ethernet_get_netif() == NULL) {
@@ -207,4 +197,4 @@ void *eth_get_ping_info(void)
     return &sg_ping_info_t;
 }
 
-/******************************************  (END OF FILE) **********************************************/
+/******************************************  (END OF FILE)  **********************************************/

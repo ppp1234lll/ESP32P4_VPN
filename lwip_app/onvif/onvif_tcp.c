@@ -13,8 +13,11 @@
 *********************************************************************************************************
 */
 #include "main.h"
+#include "esp_log.h"
 #include "onvif_tcp.h"
 #include "lwip/sockets.h"
+
+static const char *TAG = "onvif_tcp";
 
 #define ONVIF_DEBUG             0
 #define ONVIF_TCP_PRIO          9
@@ -52,16 +55,16 @@ static void onvif_tcp_query_all_osd(void)
 
         memset(&osd_params, 0, sizeof(Onvif_OSD_Param_t));
         onvif_tcp_close_sock();
-        if (onvif_tcp_link_carema(onvif_tcp_sockt, onvif_ipbuf, ONVIF_HTTP_PORT) == 0) {
+        if (onvif_tcp_link_carema(onvif_ipbuf, ONVIF_HTTP_PORT) == 0) {
             if (ONVIF_IPC_OSD_API(onvif_tcp_sockt, onvif_ipbuf, ONVIF_HTTP_PORT,
                                   sg_ipc_t->ipc_param[c_id].brand) < 0 && ONVIF_DEBUG) {
-                printf("ONVIF_IPC_OSD_API error %s\n", onvif_ipbuf);
+                ESP_LOGI(TAG, "ONVIF_IPC_OSD_API error %s", onvif_ipbuf);
             }
         }
         snprintf(sg_ipc_t->ipc_param[c_id].osd, sizeof(sg_ipc_t->ipc_param[c_id].osd),
                  "%s", osd_params.name);
         onvif_tcp_close_sock();
-        FeedFwdgt();
+        wdt_feed();
     }
     sg_onvif_tcp.status = 2;    /* 查询完成 */
 }
@@ -101,7 +104,7 @@ static void onvif_tcp_thread(void *arg)
             }
         }
 
-        FeedFwdgt();
+        wdt_feed();
         vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
@@ -217,13 +220,12 @@ int connectTimeOut(int sock_t, struct sockaddr *sock_addr, int timeout)
 *********************************************************************************************************
 *    函 数 名: onvif_tcp_link_carema
 *    功能说明: 建立到摄像机的 TCP 连接（恢复阻塞模式并设置收发超时）
-*    形    参: sockt-兼容保留参数(未使用) ip-摄像机 IP port-HTTP 端口
+*    形    参: ip-摄像机 IP port-HTTP 端口
 *    返 回 值: 0-成功 <0-失败
 *********************************************************************************************************
 */
-int onvif_tcp_link_carema(int sockt, char *ip, int port)
+int onvif_tcp_link_carema(char *ip, int port)
 {
-    LWIP_UNUSED_ARG(sockt);
     struct sockaddr_in server_addr;
     int value = 1;
 
@@ -289,7 +291,7 @@ int tcp_http_test(int sockfd)
     int len = (int)recv(sockfd, rcvData, sizeof(rcvData) - 1, 0);
     if (len > 0) {
         rcvData[len] = '\0';
-        if (ONVIF_DEBUG) printf("%s\r\n", rcvData);
+        if (ONVIF_DEBUG) ESP_LOGI(TAG, "%s", rcvData);
     }
     return len;
 }

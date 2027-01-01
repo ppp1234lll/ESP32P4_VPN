@@ -9,9 +9,11 @@
 *                                     Nonce 随机数改用 esp_random()，Created 用系统时钟 gmtime_r 计算 UTC
 *        V1.1    2026-12-28   --       buildBytes 中 nonceBytes 传给 appendArray 时强转 char *，
 *                                     修复有/无符号指针不匹配（-Werror=pointer-sign）
+*        V1.2    2026-12-31   --       删除未使用的 TAG 静态变量，消除 -Wunused-variable 编译警告
 *********************************************************************************************************
 */
 #include "onvif_digest.h"
+#include "esp_log.h"
 #include "main.h"
 #include "mbedtls/md.h"
 #include "esp_random.h"

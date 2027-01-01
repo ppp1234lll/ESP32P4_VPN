@@ -52,7 +52,7 @@ typedef struct send_msg {
     uint8_t         cmd;                      /* 命令字 */
     send_prio_t     prio;                     /* 优先级 */
     uint8_t         retries_left;             /* 剩余重试次数 */
-    uint32_t        send_tick;               /* 发送时刻(HAL_GetTick) */
+    uint32_t        send_tick;               /* 发送时刻(esp_timer_get_time()/1000) */
     uint8_t         in_use;                   /* 消息池管理：1=占用 */
     uint8_t         dst;                      /* 目标通道: SEND_DST_AUTO/0/1, 支持ACK原路返回 */
     uint8_t         wait_ack;                 /* 1=设备数据, 等平台回复; 0=对平台指令的回复, 写出即完成 */

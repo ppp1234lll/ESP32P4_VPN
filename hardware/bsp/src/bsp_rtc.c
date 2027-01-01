@@ -11,6 +11,7 @@
 *********************************************************************************************************
 */
 #include "bsp_rtc.h"
+#include "esp_log.h"
 #include "esp_err.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -20,6 +21,8 @@
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
+
+static const char *TAG = "bsp_rtc";
 
 /*
 *********************************************************************************************************
@@ -59,7 +62,7 @@ void bsp_InitRtc(void)
 
     if (rtc_is_valid() == 0)
     {
-        printf("RTC: time invalid, set to default\r\n");
+        ESP_LOGI(TAG, "RTC: time invalid, set to default");
         rtc_set_time(&default_time);
     }
 }
@@ -141,7 +144,7 @@ static void rtc_test_task(void *arg)
     while (1)
     {
         rtc_get_time(&rtc_time);
-        printf("RTC: %04d-%02d-%02d %02d:%02d:%02d %s\r\n",
+        ESP_LOGI(TAG, "RTC: %04d-%02d-%02d %02d:%02d:%02d %s",
                rtc_time.year, rtc_time.month, rtc_time.day,
                rtc_time.hour, rtc_time.minute, rtc_time.second, week_name[rtc_time.weekday]);
         vTaskDelay(pdMS_TO_TICKS(1000));

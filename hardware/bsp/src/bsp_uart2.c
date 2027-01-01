@@ -9,13 +9,17 @@
 *        V1.0    2026-12-21   --       建立文件；UART2 115200 8N1，TX=GPIO14，RX=GPIO13
 *        V1.1    2026-12-21   --       文件改名为 bsp_uart2.c，每个串口独立 c 文件
 *        V1.2    2026-12-25   --       按控制板 V1.1 原理图校正收发引脚，避开 GPS 和 WDI
+*        V1.3    2026-12-31   --       增加波特率与信号反相动态设置接口，便于实板链路排障
 *********************************************************************************************************
 */
+#include "esp_log.h"
 #include "bsp_uart.h"
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
+
+static const char *TAG = "bsp_uart2";
 
 #define CTRL_UART_TEST_PERIOD_MS   (1000)  /* 测试发送周期 ms */
 #define CTRL_UART_TEST_MAX_PRINT   (32)    /* 测试打印的最大字节数 */
@@ -94,6 +98,38 @@ int ctrl_uart_read(uint8_t *buf, uint32_t len, uint32_t timeout_ms)
 
 /*
 *********************************************************************************************************
+*    函 数 名: ctrl_uart_set_baud
+*    功能说明: 动态修改控制板串口波特率（用于实板链路排障）
+*    形    参: baud : 目标波特率
+*    返 回 值: 0=成功；-1=失败
+*********************************************************************************************************
+*/
+int ctrl_uart_set_baud(uint32_t baud)
+{
+    if (baud == 0U)
+    {
+        return -1;
+    }
+    return (uart_set_baudrate(CTRL_UART_NUM, (int)baud) == ESP_OK) ? 0 : -1;
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: ctrl_uart_set_inverse
+*    功能说明: 动态设置控制板串口收发信号反相（用于实板电平极性排障）
+*    形    参: enable : 0=正常；1=TX/RX 同时反相
+*    返 回 值: 0=成功；-1=失败
+*********************************************************************************************************
+*/
+int ctrl_uart_set_inverse(uint8_t enable)
+{
+    uint32_t mask = enable ? (UART_SIGNAL_TXD_INV | UART_SIGNAL_RXD_INV) : 0U;
+
+    return (uart_set_line_inverse(CTRL_UART_NUM, mask) == ESP_OK) ? 0 : -1;
+}
+
+/*
+*********************************************************************************************************
 *    函 数 名: ctrl_uart_test_task
 *    功能说明: 控制板串口测试任务：收到的数据以十六进制打印并原样回发；无数据时每秒发送一次测试字符串
 *    形    参: arg : 未使用
@@ -113,12 +149,13 @@ static void ctrl_uart_test_task(void *arg)
         len = ctrl_uart_read(rx, sizeof(rx), CTRL_UART_TEST_PERIOD_MS);
         if (len > 0)
         {
-            printf("CTRL rx %d bytes:", len);
+            char hex[CTRL_UART_TEST_MAX_PRINT * 3 + 24];
+            int off = snprintf(hex, sizeof(hex), "CTRL rx %d bytes:", len);
             for (i = 0; i < len && i < CTRL_UART_TEST_MAX_PRINT; i++)
             {
-                printf(" %02X", rx[i]);
+                off += snprintf(hex + off, sizeof(hex) - off, " %02X", rx[i]);
             }
-            printf("\r\n");
+            ESP_LOGI(TAG, "%s", hex);
             ctrl_uart_send(rx, len);                 // 原样回发
         }
         else

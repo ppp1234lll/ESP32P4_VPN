@@ -7,6 +7,7 @@
 *    修改记录 :
 *        版本号   日期          作者     说明
 *        V1.0    2026-12-26   --       告警检测接口声明（移植至 ESP32-P4 tasks 组件）
+*        V1.1    2026-12-31   --       移除恒 0 假保护状态查询接口 alarm_get_*_protec_status
 *********************************************************************************************************
 */
 #ifndef _ALARM_H_
@@ -15,13 +16,8 @@
 
 
 void alarm_task_function(void);
-void alarm_elec_collection_param(void);			  
-void alarm_net_collection_param(void);	 
-void alarm_sensor_collection_param(void); 
+void alarm_net_collection_param(void);
 
-uint8_t alarm_get_vlot_protec_status(void);
-uint8_t alarm_get_current_protec_status(void);
-uint8_t alarm_get_miu_protec_status(void);
 
 #endif
 /******************************************  (END OF FILE) **********************************************/

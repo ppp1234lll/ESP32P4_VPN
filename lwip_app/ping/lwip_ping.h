@@ -34,7 +34,6 @@ extern eth_ping_t sg_ping_info_t;
 int  lwip_ping_once_ms(uint32_t ip_net_order, uint32_t timeout_ms);
 
 /* 主/备 Ping 检测与远程 IP Ping（由 eth 任务周期调用） */
-void    eth_ping_timer_function(void);
 void    eth_ping_detection_function(void);
 int8_t  eth_ping_remote_ip_function(void);
 

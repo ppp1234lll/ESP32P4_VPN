@@ -18,7 +18,6 @@
 extern "C" {
 #endif
 
-void    rtsp_timer_function(void);
 int8_t  rtsp_get_ip_function(uint8_t ip[4]);
 int8_t  rtsp_connect_server(uint8_t ip[4], int port);
 int     rtsp_send_method(uint8_t ip[4]);

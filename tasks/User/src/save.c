@@ -9,6 +9,8 @@
 *                                     app_biz.h/appconfig.h）
 *        V1.2   2026-12-28   --       出厂默认参数对齐参考工程：设备名称默认留空（不再预填 HARD_NO_STR）、
 *                                     设备 ID 按参考持久化并回退 DEFALUT_DEVICE_ID、阈值灯光时段默认 0
+*        V1.3    2026-12-31   --       按令牌有效长度复制，保留末尾零与原存储格式
+*        V1.4    2027-01-01   --       新增 4G SIM 首选卡槽 NVS 读写（sim_pref：-1=自动，0=SIM1 插卡，1=SIM2 贴片卡）
 *********************************************************************************************************
 */
 #include "main.h"
@@ -23,6 +25,7 @@ static portMUX_TYPE s_nvs_init_mux = portMUX_INITIALIZER_UNLOCKED;
 #define SAVE_NVS_NS     "save"
 #define TUN_TOKEN_KEY   "tun_tok"
 #define BOOT_OTA_KEY    "boot_ota"
+#define SIM_PREF_KEY    "sim_pref"
 
 /*******************************************************************************************************
 *    函 数 名: save_lock
@@ -743,7 +746,7 @@ int8_t save_stroage_tunnel_param_function(tunnel_param_t *param)
 {
     if (param == NULL) return -1;
     char tok[32] = {0};
-    strncpy(tok, param->token, 31);
+    memcpy(tok, param->token, strnlen(param->token, sizeof(tok) - 1u));
     (void)save_blob_write(TUN_TOKEN_KEY, tok, 32);
     return save_blob_write("tunnel", param, sizeof(*param));
 }
@@ -807,5 +810,32 @@ void save_boot_ota_read_raw(struct BOOT_UPDATE_PARAM *param)
 void save_boot_ota_write_raw(const struct BOOT_UPDATE_PARAM *param)
 {
     if (param) (void)save_blob_write(BOOT_OTA_KEY, param, sizeof(*param));
+}
+
+/*******************************************************************************************************
+*    函 数 名: save_read_sim_pref_function
+*    功能说明: 读取 4G SIM 首选卡槽（NVS 无有效值或值非法时返回 -1 自动）
+*    形    参: pref : 输出首选卡槽（-1=自动：SIM1 优先回退 SIM2，0=SIM1 外置插卡，1=SIM2 贴片卡）
+*    返 回 值: void
+*******************************************************************************************************/
+void save_read_sim_pref_function(int8_t *pref)
+{
+    int8_t v = -1;
+    if (pref == NULL) return;
+    if (save_blob_read(SIM_PREF_KEY, &v, 1) != 0 || (v != 0 && v != 1)) {
+        v = -1;
+    }
+    *pref = v;
+}
+
+/*******************************************************************************************************
+*    函 数 名: save_write_sim_pref_function
+*    功能说明: 保存 4G SIM 首选卡槽到 NVS
+*    形    参: pref : 首选卡槽（-1=自动，0=SIM1 外置插卡，1=SIM2 贴片卡）
+*    返 回 值: 0 成功，-1 失败
+*******************************************************************************************************/
+int8_t save_write_sim_pref_function(int8_t pref)
+{
+    return save_blob_write(SIM_PREF_KEY, &pref, 1);
 }
 /******************************************  (END OF FILE) **********************************************/

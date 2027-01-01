@@ -12,6 +12,12 @@
 *                                     默认密码会话下改密免验原密码，成功后 app_set_code_function 落盘清 0
 *        V1.5    2026-12-29   --       req_json_load 去掉 POST body 超时重试 3 次（原最坏单请求阻塞 httpd
 *                                     4 个读超时周期），超时立即返回失败，配合 httpd recv_wait_timeout=3s
+*        V1.6    2026-12-31   --       /api/status 的 energy 遥测改直读 ctrl_board 镜像（V/A/APOWER/AKW/T/H/DS/WATER/P），
+*                                     不再引用已删除的本机传感器缓存与 det_get_* 接口
+*        V1.7    2026-12-31   --       删除恒 false 的 volt_prot/cur_prot/miu_prot 假保护状态输出；
+*                                     /api/control/relay 改走控制板 0xD1（app_power_ctrl_function），按真实结果返回错误码
+*        V1.8    2026-12-31   --       修复 /api/status 恒 500「响应构造失败」：energy 块多写一个 wjw_obj_begin
+*                                     且无配对 obj_end，根对象闭合后深度仍为 1，wjw_finish 返回 -1；删除多余一行
 *        V1.3    2026-12-28   --       修复 -Werror 编译问题：h_thresholds_put 同行双 if 拆行消除
 *                                     misleading-indentation，4 处 snprintf 加精度限定防止
 *                                     format-truncation 告警
@@ -21,22 +27,32 @@
 *        V1.0    2026-12-28   --       新建文件：RESTful JSON API（登录会话 Bearer Token、状态与遥测、系统/阈值、
 *                                      本机网络、远端服务器、6 路摄像机与 ONVIF 搜索、SNMP OID 配置/直连测试/结果读取、
 *                                      OTA/上传地址与触发、4G 隧道、维护操作与供电复位），全部校验后落本工程 app_* 接口
+*        V1.9    2027-01-01   --       新增完整 OTA 接口：GET /api/ota（实时进度/分区信息）、POST /api/ota/upload
+*                                     （浏览器直传标准 Demo.bin 流式写下一 OTA 分区，支持 ?reboot=0）、POST /api/ota/url
+*                                     （从 http:// URL 拉取 Demo.bin）、POST /api/ota/cancel；修正 /api/update/start
+*                                     auto 通道选择为网线连接判定并检查启动结果
 *    Copyright (C), 2026-2026, 蜂鸟 www.flybee.com
 *********************************************************************************************************
 */
 #include "main.h"
 #include "web_api.h"
 #include "web_json.h"
+#include "update.h"
+#include "ml353_rndis.h"
 #include "esp_http_server.h"
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_ota_ops.h"
+#include "esp_app_desc.h"
+#include "esp_partition.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "lwip/sockets.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <sys/time.h>
 
 #define WEB_TAG                     "web_api"
 #define WEB_JSON_BODY_MAX           4096U
@@ -283,8 +299,8 @@ static bool require_auth_ex(httpd_req_t *req, bool allow_pwd_pending)
     if (s_token[0] != '\0' &&
         httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof(hdr)) == ESP_OK &&
         strncmp(hdr, "Bearer ", 7) == 0 && strcmp(hdr + 7, s_token) == 0 &&
-        (HAL_GetTick() - s_token_ms) < WEB_SESSION_TIMEOUT_MS) {
-        s_token_ms = HAL_GetTick();
+        ((uint32_t)(esp_timer_get_time() / 1000) - s_token_ms) < WEB_SESSION_TIMEOUT_MS) {
+        s_token_ms = (uint32_t)(esp_timer_get_time() / 1000);
         if (s_pwd_change_pending && !allow_pwd_pending) {
             (void)send_pwd_change_required(req);
             return false;
@@ -308,7 +324,7 @@ static void gen_session_token(void)
         snprintf(s_token + i * 8, 9, "%08x", (unsigned int)esp_random());
     }
     s_token[32] = '\0';
-    s_token_ms = HAL_GetTick();
+    s_token_ms = (uint32_t)(esp_timer_get_time() / 1000);
 }
 
 static esp_err_t h_login(httpd_req_t *req)
@@ -434,7 +450,7 @@ static esp_err_t h_modem_flow(httpd_req_t *req)
     wjw_kv_str(&w, "cclk", s.cclk);
     wjw_kv_str(&w, "server_addr", s.server_addr);
     wjw_kv_str(&w, "last_error", s.last_error);
-    wjw_kv_str(&w, "mode", "UART AT (esp_modem)");
+    wjw_kv_str(&w, "mode", "USB RNDIS (UART AT)");
 
     wjw_key(&w, "steps");
     wjw_arr_begin(&w);
@@ -485,7 +501,6 @@ static esp_err_t h_status(httpd_req_t *req)
 
     struct local_ip_t *local = (struct local_ip_t *)app_get_local_network_function();
     struct device_param *dev = (struct device_param *)app_get_device_param_function();
-    data_collection_t *dc = (data_collection_t *)det_get_collect_data();
     esp_netif_ip_info_t ip_info;
     bool have_ip_info = (ethernet_get_ip(&ip_info) == ESP_OK);
 
@@ -531,7 +546,7 @@ static esp_err_t h_status(httpd_req_t *req)
     wjw_kv_str(&w, "hw_ver", HARD_NO_STR);
     wjw_kv_str(&w, "part", part_label);
     wjw_kv_str(&w, "name", (const char *)dev->name);
-    wjw_kv_uint(&w, "uptime_s", (uint64_t)(HAL_GetTick() / 1000U));
+    wjw_kv_uint(&w, "uptime_s", (uint64_t)((uint32_t)(esp_timer_get_time() / 1000) / 1000U));
     wjw_kv_uint(&w, "min_free_heap", (uint64_t)esp_get_minimum_free_heap_size());
     wjw_kv_uint(&w, "spiram_free", (uint64_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     wjw_kv_str(&w, "gw", run_gw);
@@ -539,25 +554,26 @@ static esp_err_t h_status(httpd_req_t *req)
     wjw_kv_uint(&w, "udp_status", eth_get_udp_status());
     wjw_kv_bool(&w, "web_running", true);
 
-    /* 电气与环境遥测（来自 det 采集模块） */
-    wjw_obj_begin(&w);
-    wjw_key(&w, "energy");
-    wjw_obj_begin(&w);
-    wjw_kv_float(&w, "voltage", dc->total_energy.voltage, 2);
-    wjw_kv_float(&w, "current", dc->total_energy.current, 3);
-    wjw_kv_float(&w, "power", dc->total_energy.power, 2);
-    wjw_kv_float(&w, "dc_volt", dc->dcin_voltage, 2);
-    wjw_kv_float(&w, "total_kwh", det_get_total_energy_handler(0), 3);
-    wjw_kv_float(&w, "temp", det_get_inside_temp(), 2);
-    wjw_kv_float(&w, "humi", det_get_inside_humi(), 2);
-    wjw_kv_uint(&w, "door", det_get_cabinet_door_status());
-    wjw_kv_uint(&w, "water", det_get_water_status());
-    wjw_kv_uint(&w, "attitude", det_get_cabinet_posture());
-    wjw_kv_uint(&w, "fault_code", app_get_fault_code_function());
-    wjw_kv_bool(&w, "volt_prot", app_get_vlot_protec_status() != 0);
-    wjw_kv_bool(&w, "cur_prot", app_get_current_status() != 0);
-    wjw_kv_bool(&w, "miu_prot", app_get_miu_protec_status() != 0);
-    wjw_obj_end(&w);
+    /* 电气与环境遥测（直读控制板状态镜像；本机不接这些传感器，不再读本机采集缓存） */
+    {
+        ctrl_board_status_t cb;
+        bool cb_ok = ctrl_board_snapshot(&cb);
+
+        wjw_key(&w, "energy");
+        wjw_obj_begin(&w);
+        wjw_kv_float(&w, "voltage", (cb_ok && cb.valid.V) ? (double)cb.data.V : 0.0, 2);
+        wjw_kv_float(&w, "current", (cb_ok && cb.valid.A) ? (double)cb.data.A : 0.0, 3);
+        wjw_kv_float(&w, "power", (cb_ok && cb.data.APOWER[0]) ? atof(cb.data.APOWER) : 0.0, 2);
+        wjw_kv_float(&w, "dc_volt", 0.0, 2);
+        wjw_kv_float(&w, "total_kwh", (cb_ok && cb.data.AKW[0]) ? atof(cb.data.AKW) : 0.0, 3);
+        wjw_kv_float(&w, "temp", (cb_ok && cb.valid.T) ? (double)cb.data.T : 0.0, 2);
+        wjw_kv_float(&w, "humi", (cb_ok && cb.valid.H) ? (double)cb.data.H : 0.0, 2);
+        wjw_kv_uint(&w, "door", (cb_ok && cb.valid.DS) ? (uint32_t)cb.data.DS : 0U);
+        wjw_kv_uint(&w, "water", (cb_ok && cb.valid.WATER) ? (uint32_t)cb.data.WATER : 0U);
+        wjw_kv_uint(&w, "attitude", (cb_ok && cb.valid.P) ? (uint32_t)cb.data.P : 0U);
+        wjw_kv_uint(&w, "fault_code", app_get_fault_code_function());
+        wjw_obj_end(&w);
+    }
 
     /* 6 路摄像机状态 */
     wjw_key(&w, "cam_status");
@@ -1383,19 +1399,19 @@ static esp_err_t h_update_start(httpd_req_t *req)
     }
     req_json_free(&rj);
 
-    if (update_get_mode_function() != UPDATE_MODE_NULL) {
+    if (update_is_busy()) {
         return send_err(req, "409 Conflict", "设备正在升级中，请勿重复触发");
     }
 
-    bool eth_ok = (eth_get_tcp_status() == LWIP_TCP_CONNECT || eth_get_network_cable_status() != 0);
-    bool gsm_ok = (gsm_get_network_connect_status_function() != 0);
+    bool eth_ok = (eth_get_network_cable_status() != 0);
+    bool gsm_ok = (gsm_get_network_connect_status_function() != 0 || ml353_rndis_is_up());
     uint8_t mode = UPDATE_MODE_NULL;
 
     if (strcmp(channel, "eth") == 0) mode = UPDATE_MODE_LWIP;
     else if (strcmp(channel, "gprs") == 0) mode = UPDATE_MODE_GPRS;
     else if (strcmp(channel, "auto") == 0) {
-        if (eth_get_tcp_status() == LWIP_TCP_CONNECT) mode = UPDATE_MODE_LWIP;
-        else if (gsm_get_network_connect_status_function() == 1) mode = UPDATE_MODE_GPRS;
+        if (eth_ok) mode = UPDATE_MODE_LWIP;
+        else if (gsm_ok) mode = UPDATE_MODE_GPRS;
     } else {
         return send_err(req, "400 Bad Request", "channel 只能是 auto/eth/gprs");
     }
@@ -1407,7 +1423,10 @@ static esp_err_t h_update_start(httpd_req_t *req)
         return send_err(req, "400 Bad Request", "当前没有可用网络用于升级");
     }
 
-    update_set_update_mode(mode);
+    esp_err_t rc = update_start_server_ota(mode);
+    if (rc != ESP_OK) {
+        return send_err(req, "500 Internal Server Error", esp_err_to_name(rc));
+    }
     char buf[128];
     wjw_t w;
     wjw_init(&w, buf, sizeof(buf));
@@ -1416,6 +1435,231 @@ static esp_err_t h_update_start(httpd_req_t *req)
     wjw_kv_uint(&w, "mode", mode);
     wjw_obj_end(&w);
     return send_wjw(req, &w);
+}
+
+/* ------------------------------- 完整 OTA 升级接口（/api/ota*） ------------------------------- */
+#define WEB_OTA_UPLOAD_RECV_TIMEOUT_SEC     30      /* 上传期间放宽单块接收超时（刷写 Flash 可能阻塞 TCP 消费） */
+#define WEB_OTA_HTTPD_RECV_TIMEOUT_SEC      3       /* 与 local_web.c 的 cfg.recv_wait_timeout 保持一致 */
+
+/* 独立任务延时重启，避免在 httpd 任务里先重启导致浏览器收不到响应 */
+static void ota_delayed_reboot_task(void *arg)
+{
+    uint32_t delay_ms = (uint32_t)(uintptr_t)arg;
+    vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    app_system_softreset();
+    vTaskDelete(NULL);
+}
+
+/* GET /api/ota：返回实时 OTA 进度、错误原因、当前运行/启动/下一升级分区及固件版本 */
+static esp_err_t h_ota_get(httpd_req_t *req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    update_progress_t p;
+    update_get_progress(&p);
+
+    const esp_partition_t *run_p = esp_ota_get_running_partition();
+    const esp_partition_t *boot_p = esp_ota_get_boot_partition();
+    const esp_partition_t *next_p = esp_ota_get_next_update_partition(NULL);
+    const esp_app_desc_t *desc = esp_app_get_description();
+    struct update_addr *ota = (struct update_addr *)app_get_http_ota_function();
+
+    char buf[1024];
+    wjw_t w;
+    wjw_init(&w, buf, sizeof(buf));
+    wjw_obj_begin(&w);
+    wjw_kv_bool(&w, "ok", true);
+    wjw_kv_uint(&w, "mode", p.mode);
+    wjw_kv_uint(&w, "state", p.state);
+    wjw_kv_bool(&w, "channel_rndis", p.channel_rndis != 0);
+    wjw_kv_uint(&w, "error_code", p.error_code);
+    wjw_kv_uint(&w, "written", p.written_bytes);
+    wjw_kv_uint(&w, "total", p.total_bytes);
+    wjw_kv_uint(&w, "percent", p.percent);
+    wjw_kv_bool(&w, "running", update_is_busy());
+    wjw_kv_str(&w, "message", p.message);
+    wjw_kv_str(&w, "run_part", run_p ? run_p->label : "-");
+    wjw_kv_str(&w, "boot_part", boot_p ? boot_p->label : "-");
+    wjw_kv_str(&w, "next_part", next_p ? next_p->label : "-");
+    wjw_kv_uint(&w, "part_size", next_p ? next_p->size : 0);
+    wjw_kv_str(&w, "version", desc ? desc->version : SOFT_NO_STR);
+    if (ota != NULL) {
+        char ip_str[20];
+        snprintf(ip_str, sizeof(ip_str), "%u.%u.%u.%u", (unsigned)ota->ip[0], (unsigned)ota->ip[1],
+                 (unsigned)ota->ip[2], (unsigned)ota->ip[3]);
+        wjw_kv_str(&w, "ota_ip", ip_str);
+        wjw_kv_uint(&w, "ota_port", ota->port);
+    }
+    wjw_obj_end(&w);
+    return send_wjw(req, &w);
+}
+
+/*
+ * POST /api/ota/upload：body 直接放标准固件 Demo.bin 原始字节（application/octet-stream），可选 ?reboot=0。
+ * 数据流式写入 esp_ota_get_next_update_partition，只有全部写完并通过 esp_ota_end 校验才切换 otadata，
+ * 中途断网/格式错误/超时/用户取消均只中止会话，当前启动分区不受影响。
+ */
+static esp_err_t h_ota_upload(httpd_req_t *req)
+{
+    if (!require_auth(req)) return ESP_OK;
+
+    const esp_partition_t *next_p = esp_ota_get_next_update_partition(NULL);
+    size_t content_len = req->content_len;
+    if (content_len == 0 || next_p == NULL || content_len > next_p->size) {
+        return send_err(req, "400 Bad Request", "固件长度为空或超过 OTA 分区容量（请直接上传未压缩的 Demo.bin）");
+    }
+    if (update_is_busy()) {
+        return send_err(req, "409 Conflict", "设备正在升级中，请先等待完成或取消当前升级");
+    }
+
+    bool auto_reboot = true;
+    char qbuf[64];
+    if (httpd_req_get_url_query_str(req, qbuf, sizeof(qbuf)) == ESP_OK) {
+        char rv[8] = {0};
+        if (httpd_query_key_value(qbuf, "reboot", rv, sizeof(rv)) == ESP_OK && strcmp(rv, "0") == 0) {
+            auto_reboot = false;
+        }
+    }
+
+    int fd = httpd_req_to_sockfd(req);
+    struct timeval tv;
+    tv.tv_sec = WEB_OTA_UPLOAD_RECV_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+    if (fd >= 0) (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    if (update_ota_begin_stream(content_len, UPDATE_MODE_LOCAL, false) != ESP_OK) {
+        tv.tv_sec = WEB_OTA_HTTPD_RECV_TIMEOUT_SEC;
+        if (fd >= 0) (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        update_progress_t p;
+        update_get_progress(&p);
+        return send_err(req, "409 Conflict", p.message[0] ? p.message : "OTA 会话启动失败");
+    }
+
+    uint8_t buf[2048];
+    size_t left = content_len;
+    uint32_t timeout_cnt = 0;
+    esp_err_t wret = ESP_OK;
+    char fail_msg[96] = {0};
+    const char *fail_status = "400 Bad Request";
+
+    while (left > 0) {
+        size_t want = (left > sizeof(buf)) ? sizeof(buf) : left;
+        int r = httpd_req_recv(req, (char *)buf, want);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeout_cnt > 3U) {
+                wret = ESP_ERR_TIMEOUT;
+                update_ota_abort();
+                update_ota_report_error(UPDATE_ERR_NET, "upload recv timeout");
+                fail_status = "504 Gateway Timeout";
+                snprintf(fail_msg, sizeof(fail_msg), "上传接收超时（请检查网络或重新上传）");
+                break;
+            }
+            continue;
+        }
+        if (r <= 0) {
+            wret = ESP_FAIL;
+            update_ota_abort();
+            update_ota_report_error(UPDATE_ERR_NET, "upload disconnected");
+            snprintf(fail_msg, sizeof(fail_msg), "上传连接中断，固件写入已中止（当前固件不受影响）");
+            break;
+        }
+        timeout_cnt = 0;
+        wret = update_ota_write_stream(buf, (size_t)r);
+        if (wret != ESP_OK) {
+            update_progress_t p;
+            update_get_progress(&p);
+            fail_status = (p.error_code == UPDATE_ERR_CANCEL) ? "409 Conflict" : "422 Unprocessable Entity";
+            snprintf(fail_msg, sizeof(fail_msg), "%.63s", p.message[0] ? p.message : "固件写入失败");
+            break;
+        }
+        left -= (size_t)r;
+        wdt_feed();
+    }
+
+    if (wret == ESP_OK) {
+        wret = update_ota_end_stream(true);
+        if (wret != ESP_OK) {
+            update_progress_t p;
+            update_get_progress(&p);
+            fail_status = "422 Unprocessable Entity";
+            snprintf(fail_msg, sizeof(fail_msg), "%.63s", p.message[0] ? p.message : "固件镜像校验失败");
+        }
+    }
+
+    tv.tv_sec = WEB_OTA_HTTPD_RECV_TIMEOUT_SEC;
+    if (fd >= 0) (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    if (wret != ESP_OK) {
+        return send_err(req, fail_status, fail_msg[0] ? fail_msg : "OTA 上传失败");
+    }
+
+    char resp[192];
+    wjw_t w;
+    wjw_init(&w, resp, sizeof(resp));
+    wjw_obj_begin(&w);
+    wjw_kv_bool(&w, "ok", true);
+    wjw_kv_uint(&w, "written", content_len);
+    wjw_kv_bool(&w, "reboot", auto_reboot);
+    wjw_obj_end(&w);
+    esp_err_t sret = send_wjw(req, &w);
+
+    if (auto_reboot) {
+        if (xTaskCreate(ota_delayed_reboot_task, "ota_reboot", 3072, (void *)(uintptr_t)2000U, 5, NULL) != pdPASS) {
+            ESP_LOGE(WEB_TAG, "create ota_reboot task failed");
+        }
+    }
+    return sret;
+}
+
+/* POST /api/ota/url：JSON {"url":"http://.../Demo.bin","channel":"auto|eth|gprs"}，后台流式拉取并重启 */
+static esp_err_t h_ota_url_start(httpd_req_t *req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    req_json_t rj;
+    char url[240] = {0};
+    char channel[16] = "auto";
+    if (!req_json_load(req, &rj)) return send_err(req, "400 Bad Request", "请求体不是有效 JSON");
+    bool ok = get_str_copy(rj.body, rj.toks, 0, "url", url, sizeof(url), false);
+    if (ok && wj_obj_get(rj.body, rj.toks, 0, "channel") >= 0) {
+        ok = get_str_copy(rj.body, rj.toks, 0, "channel", channel, sizeof(channel), false);
+    }
+    req_json_free(&rj);
+    if (!ok || strncmp(url, "http://", 7) != 0) {
+        return send_err(req, "400 Bad Request", "url 必须为 http:// 开头的有效地址（当前 OTA 不支持 https）");
+    }
+
+    bool via_rndis = false;
+    if (strcmp(channel, "gprs") == 0) via_rndis = true;
+    else if (strcmp(channel, "eth") == 0) via_rndis = false;
+    else if (strcmp(channel, "auto") == 0) via_rndis = (eth_get_network_cable_status() == 0);
+    else return send_err(req, "400 Bad Request", "channel 只能是 auto/eth/gprs");
+
+    esp_err_t rc = update_start_url_ota(url, via_rndis);
+    if (rc != ESP_OK) {
+        update_progress_t p;
+        update_get_progress(&p);
+        if (rc == ESP_ERR_INVALID_STATE || update_is_busy()) {
+            return send_err(req, "409 Conflict", "通道未联网或已有升级任务在运行，无法启动 URL 升级");
+        }
+        return send_err(req, "400 Bad Request", p.message[0] ? p.message : esp_err_to_name(rc));
+    }
+
+    char buf[160];
+    wjw_t w;
+    wjw_init(&w, buf, sizeof(buf));
+    wjw_obj_begin(&w);
+    wjw_kv_bool(&w, "ok", true);
+    wjw_kv_uint(&w, "mode", UPDATE_MODE_URL);
+    wjw_kv_bool(&w, "via_rndis", via_rndis);
+    wjw_obj_end(&w);
+    return send_wjw(req, &w);
+}
+
+/* POST /api/ota/cancel：请求安全取消当前后台升级或本机上传会话 */
+static esp_err_t h_ota_cancel(httpd_req_t *req)
+{
+    if (!require_auth(req)) return ESP_OK;
+    update_request_cancel();
+    return send_ok(req);
 }
 
 static esp_err_t h_upload_start(httpd_req_t *req)
@@ -1580,15 +1824,18 @@ static esp_err_t h_relay_control(httpd_req_t *req)
     if (!require_auth(req)) return ESP_OK;
     req_json_t rj;
     if (!req_json_load(req, &rj)) return send_err(req, "400 Bad Request", "请求体不是有效 JSON");
-    int64_t num = 0;
-    bool p = false;
-    bool ok = get_int_range(rj.body, rj.toks, 0, "num", 1, RELAY_NUM, &num, &p);
+    int64_t num = 0, act = 3;
+    bool p_num = false, p_act = false;
+    bool ok = get_int_range(rj.body, rj.toks, 0, "num", 1, 3, &num, &p_num);
+    ok = get_int_range(rj.body, rj.toks, 0, "act", 1, 3, &act, &p_act) && ok;
     req_json_free(&rj);
-    if (!ok || !p) return send_err(req, "400 Bad Request", "num 必须为 1~6（对应输出通道编号）");
+    if (!ok || !p_num) return send_err(req, "400 Bad Request", "num 必须为 1~3（控制板继电器通道）；可选 act=1开/2断/3重启，默认 3");
 
-    if (app_opeare_relay_function((uint8_t)num) != 0) {
-        return send_err(req, "409 Conflict", "该通道正在复位中，请等待复位完成后再操作");
-    }
+    /* 真实下发 0xD1 到控制板，链路未通或命令在飞时如实返回错误，不再本地假装执行 */
+    int rc = app_power_ctrl_function((uint8_t)num, (uint8_t)act);
+    if (rc == -4) return send_err(req, "503 Service Unavailable", "控制板链路未连接，无法下发继电器控制");
+    if (rc == -3) return send_err(req, "409 Conflict", "上一笔继电器命令正在执行，请 2 秒后重试");
+    if (rc != 0)  return send_err(req, "500 Internal Server Error", "继电器控制指令入队失败");
     return send_ok(req);
 }
 
@@ -1637,6 +1884,10 @@ esp_err_t web_api_register(httpd_handle_t server)
         { "/api/update",           HTTP_GET,  h_update_get },
         { "/api/update",           HTTP_PUT,  h_update_put },
         { "/api/update/start",     HTTP_POST, h_update_start },
+        { "/api/ota",              HTTP_GET,  h_ota_get },
+        { "/api/ota/upload",       HTTP_POST, h_ota_upload },
+        { "/api/ota/url",          HTTP_POST, h_ota_url_start },
+        { "/api/ota/cancel",       HTTP_POST, h_ota_cancel },
         { "/api/upload/start",     HTTP_POST, h_upload_start },
         { "/api/tunnel",           HTTP_GET,  h_tunnel_get },
         { "/api/tunnel",           HTTP_PUT,  h_tunnel_put },
@@ -1660,4 +1911,4 @@ esp_err_t web_api_register(httpd_handle_t server)
     return ESP_OK;
 }
 
-/******************************************  (END OF FILE) **********************************************/
+/******************************************  (END OF FILE)  **********************************************/

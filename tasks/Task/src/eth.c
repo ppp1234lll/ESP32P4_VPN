@@ -152,14 +152,14 @@ int8_t eth_carema_search_function(void)
     switch (s_onvif_flag) {
         case ETH_ONVIF_START:
             if (carema_start_time == 0) {
-                carema_start_time = HAL_GetTick();
+                carema_start_time = (uint32_t)(esp_timer_get_time() / 1000);
             }
             /* 启动 ONVIF UDP 搜索任务（未运行时启动一次） */
             if (!onvif_udp_is_running() && onvif_udp_get_state() == LWIP_UDP_NO_CONNECT) {
                 onvif_udp_start();
             }
 
-            if ((HAL_GetTick() - carema_start_time) >= 10000U) {     /* 10s 搜索超时 */
+            if (((uint32_t)(esp_timer_get_time() / 1000) - carema_start_time) >= 10000U) {     /* 10s 搜索超时 */
                 onvif_udp_request_reset();
                 s_onvif_flag = ETH_ONVIF_END;
                 carema_start_time = 0;
@@ -180,13 +180,13 @@ int8_t eth_carema_search_function(void)
                 s_onvif_flag = ETH_ONVIF_END;
                 return -3;
             }
-            if (carema_osd_time == 0) carema_osd_time = HAL_GetTick();
+            if (carema_osd_time == 0) carema_osd_time = (uint32_t)(esp_timer_get_time() / 1000);
 
             if (!onvif_tcp_is_running() && onvif_tcp_get_state() == LWIP_TCP_NO_CONNECT) {
                 onvif_tcp_client_start();
             }
 
-            if ((HAL_GetTick() - carema_osd_time) >= 5000U) {        /* 5s OSD 查询超时 */
+            if (((uint32_t)(esp_timer_get_time() / 1000) - carema_osd_time) >= 5000U) {        /* 5s OSD 查询超时 */
                 onvif_tcp_request_reset();
                 s_onvif_flag = ETH_ONVIF_END;
                 carema_osd_time = 0;
@@ -259,8 +259,8 @@ static void eth_camera_mode_poll_function(void)
         default:
             rtsp_thread_stop();
             if (s_onvif_flag != ETH_ONVIF_END) return;    /* ONVIF 搜索期间不重复巡检 */
-            if ((HAL_GetTick() - last_ping_check_ms) <= 30000U) return;
-            last_ping_check_ms = HAL_GetTick();
+            if (((uint32_t)(esp_timer_get_time() / 1000) - last_ping_check_ms) <= 30000U) return;
+            last_ping_check_ms = (uint32_t)(esp_timer_get_time() / 1000);
             for (uint8_t i = 0; i < LWIP_ETH_MAX_CAMERAS; i++) {
                 if (app_get_camera_function(ip, i) == 0 &&
                     !(ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0)) {

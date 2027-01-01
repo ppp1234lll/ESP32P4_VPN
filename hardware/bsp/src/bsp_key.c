@@ -11,12 +11,15 @@
 *********************************************************************************************************
 */
 #include "bsp_key.h"
+#include "esp_log.h"
 #include "button_gpio.h"
 #include "iot_button.h"
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
+
+static const char *TAG = "bsp_key";
 
 /*
 	3、按键（低电平有效）：
@@ -207,19 +210,19 @@ void key_test(void)
         event = key_get_event();
         if(event == KEY_EVENT_LONG)
         {
-            printf("KEY: long press\r\n");
+            ESP_LOGI(TAG, "KEY: long press");
         }
         else if(event == KEY_SIX_CLICK)
         {
-            printf("KEY: 6 short press\r\n");
+            ESP_LOGI(TAG, "KEY: 6 short press");
         }
         else if(event == KEY_EVENT_PWR_ON)
         {
-            printf("KEY: PWR on (12V present)\r\n");
+            ESP_LOGI(TAG, "KEY: PWR on (12V present)");
         }
         else if(event == KEY_EVENT_PWR_OFF)
         {
-            printf("KEY: PWR off (12V absent)\r\n");
+            ESP_LOGI(TAG, "KEY: PWR off (12V absent)");
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }

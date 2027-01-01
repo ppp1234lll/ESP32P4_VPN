@@ -16,17 +16,24 @@
 *        V1.5    2026-12-28   --       COM_FLAG_SNMP_PARAM 适配 LWIP/snmp_udp 真实查询：启动后等待查询完成
 *                                     或超时（1500ms/8000ms）再回复 CR_QUERY_SNMP_INFO，并清 eth SNMP 请求标志
 *        V1.6    2026-12-28   --       新增 app_set_snmp_dev_type_function()，供本地 Web SNMP 测试设置目标设备类型
+*        V1.7    2026-12-31   --       移除 tasks/port 兼容层：RTC 时间结构改用 RTC_Time、删除无操作的
+*                                     bsp_WriteCpuFlash_Save 占位调用；喂狗改 wdt_feed、HAL_GetTick 改
+*                                     esp_timer_get_time()/1000、DEBUG_ENABLE 改 ESP_LOGD
+*        V1.8    2026-12-31   --       删除空壳继电器/保护/采集接口（app_open_exec_task_function 等）、
+*                                     恒 0 状态桩（MCB/LN/PE/电压电流漏电保护）与无实物的 net_reload/relay_reset
+*                                     假状态机；新增真实 app_power_ctrl_function() 经 0xD1 控制控制板继电器
 *    Copyright (C), 2026-2026, 蜂鸟 www.flybee.com
 *********************************************************************************************************
 */
 #include "main.h"
 #include "esp_heap_caps.h"
+
+static const char *TAG = "app";
 #include "start.h"
 
 /* 发送缓冲区 */
 #define APP_SEND_BUFF_SIZE    (2048)
 #define SERVER_LINK_TIME      (300000U) /* 服务器连接回退时间：5min，单位 ms */
-#define NETWAOK_RELOAD_TIME   (60)
 
 
 typedef struct
@@ -55,15 +62,6 @@ typedef struct
         uint8_t caramer_num;            // 摄像机编号  20220329
         uint8_t snmp_dev_type;          // SNMP设备类型：摄像机0/1、ONV、交换机
     } sys;
-    struct
-    {
-        uint8_t lwip_reset;                     // 网络重启标志
-        uint8_t relay_reset[RELAY_NUM];         // 继电器-标志位
-
-        uint8_t net_reload_id[RELAY_NUM];       // 网络设备重启
-        uint8_t net_reload_num[RELAY_NUM];      // 网络设备重启次数    
-        uint8_t net_reload_times[RELAY_NUM];    // 网络设备重启计时    
-    } sys_flag;
     uint8_t memory;             // 内存利用率
 }sys_operate_t;
 
@@ -80,7 +78,7 @@ static portMUX_TYPE s_app_tunnel_mux = portMUX_INITIALIZER_UNLOCKED;
     60000,
     DEFALUT_ONVIF_TIME,
 };                 // 通信参数：心跳、上报、ping间隔时间
- rtc_time_t  sg_rtctime_t = {0};        // rtc采集间隔时间
+ RTC_Time    sg_rtctime_t = {0};        // 当前 RTC 时间（每秒刷新）
  snmp_oid_t  sg_snmp_oid_t = {0};       // SNMP OID
  tunnel_param_t sg_tunnel_param_t;      // 4G隧道参数(启动时由存储/默认值填充)
 
@@ -105,24 +103,20 @@ void app_task_function(void)
         app_task_save_function();           // 存储相关任务
         log_process_print_request();        // Web 日志打印请求(移到 app 任务执行, 避免占用 tcpip 线程栈)
         com_deal_main_function();           // 处理接收数据
-        app_sys_operate_relay();            // 继电器复位处理(先于发送: 断电/上电立即上报与回复ACK同轮组包, 上报先发出)
         app_com_send_function();            // 通信发送
-        app_open_exec_task_function();        
-        app_sys_net_operate_relay();
         
-        if(HAL_GetTick() - last_get_time >= 1000)
+        if((uint32_t)(esp_timer_get_time() / 1000) - last_get_time >= 1000)
         {
-            last_get_time = HAL_GetTick();
+            last_get_time = (uint32_t)(esp_timer_get_time() / 1000);
             RTC_Time rt_now;
             rtc_get_time(&rt_now);
-            sg_rtctime_t.year = (uint16_t)rt_now.year;
-            sg_rtctime_t.month = (uint8_t)rt_now.month;
-            sg_rtctime_t.data = (uint8_t)rt_now.day;
-            sg_rtctime_t.week = (uint8_t)rt_now.weekday;
-            sg_rtctime_t.hour = (uint8_t)rt_now.hour;
-            sg_rtctime_t.min = (uint8_t)rt_now.minute;
-            sg_rtctime_t.sec = (uint8_t)rt_now.second;
-            app_sys_net_relay_reload_num_times();   /* 原 TIMER6 1s 周期重连次数计时 */
+            sg_rtctime_t.year = rt_now.year;
+            sg_rtctime_t.month = rt_now.month;
+            sg_rtctime_t.day = rt_now.day;
+            sg_rtctime_t.weekday = rt_now.weekday;
+            sg_rtctime_t.hour = rt_now.hour;
+            sg_rtctime_t.minute = rt_now.minute;
+            sg_rtctime_t.second = rt_now.second;
             
             /* 内存利用率 */
             {
@@ -133,16 +127,16 @@ void app_task_function(void)
             }
         }
         /* 每5s打印一次任务列表 */
-        // if (HAL_GetTick() - task_list_tick >= 5000)
+        // if ((uint32_t)(esp_timer_get_time() / 1000) - task_list_tick >= 5000)
         // {
-        //     task_list_tick = HAL_GetTick();
+        //     task_list_tick = (uint32_t)(esp_timer_get_time() / 1000);
         //     char task_buf[1024];
         //     vTaskList(task_buf);
-        //     DEBUG_ENABLE(DBG_APP_RUNTIME_LOG,"%s", task_buf);
+        //     ESP_LOGD(TAG,"%s", task_buf);
         // }
-        app_com_time_function();            /* 心跳/上报计时（内部按 HAL_GetTick 毫秒差值累加） */
+        app_com_time_function();            /* 心跳/上报计时（内部按 esp_timer_get_time()/1000 毫秒差值累加） */
         app_server_link_status_function();  /* 服务器配置回退检测（毫秒差值） */
-        FeedFwdgt();    
+        wdt_feed();    
         // 接收已事件驱动: 阻塞点在 com_deal_main_function 内的帧队列等待(≤10ms), 不再固定延时
     }
 }
@@ -336,9 +330,9 @@ void app_deal_com_flag_function(void)
     {
         if (onvif_time == 0)
         {
-            DEBUG_ENABLE(DBG_APP_RUNTIME_LOG,"..........start onvif............\n");
+            ESP_LOGD(TAG,"..........start onvif............\n");
             eth_set_onvif_flag(ETH_ONVIF_START);
-            onvif_time = HAL_GetTick();
+            onvif_time = (uint32_t)(esp_timer_get_time() / 1000);
         }
         else
         {
@@ -348,9 +342,9 @@ void app_deal_com_flag_function(void)
                 eth_set_onvif_flag(ETH_ONVIF_START);
             }
 
-            if ((eth_get_onvif_flag() == ETH_ONVIF_END) || (HAL_GetTick() - onvif_time > 15000))
+            if ((eth_get_onvif_flag() == ETH_ONVIF_END) || ((uint32_t)(esp_timer_get_time() / 1000) - onvif_time > 15000))
             {
-                DEBUG_ENABLE(DBG_APP_RUNTIME_LOG,".........end onvif............\n");
+                ESP_LOGD(TAG,".........end onvif............\n");
                 onvif_time = 0;
                 sg_sysoperate_t.com_flag.status &= ~COM_FLAG_IPC_INFO;
 
@@ -370,10 +364,10 @@ void app_deal_com_flag_function(void)
         static uint8_t s_snmp_launched = 0;
         if (snmp_time == 0)
         {
-            DEBUG_ENABLE(DBG_APP_RUNTIME_LOG,"..........start snmp param............\n");
+            ESP_LOGD(TAG,"..........start snmp param............\n");
             s_snmp_launched = 0;
             eth_set_snmp_flag(1);               // 请求 eth 任务经状态机创建SNMP任务
-            snmp_time = HAL_GetTick();
+            snmp_time = (uint32_t)(esp_timer_get_time() / 1000);
         }
         else
         {
@@ -381,11 +375,11 @@ void app_deal_com_flag_function(void)
             if (s_snmp_launched == 0 && snmp_udp_is_running() != 0U) s_snmp_launched = 1;
             bool snmp_done = ((s_snmp_launched != 0) &&
                               (!snmp_udp_is_running() || snmp_get_status() == SNMP_NONE)) ||
-                             (s_snmp_launched == 0 && (HAL_GetTick() - snmp_time > 1500U)) ||
-                             (HAL_GetTick() - snmp_time > 8000U);
+                             (s_snmp_launched == 0 && ((uint32_t)(esp_timer_get_time() / 1000) - snmp_time > 1500U)) ||
+                             ((uint32_t)(esp_timer_get_time() / 1000) - snmp_time > 8000U);
             if (snmp_done)
             {
-                DEBUG_ENABLE(DBG_APP_RUNTIME_LOG,".........end snmp param............\n");
+                ESP_LOGD(TAG,".........end snmp param............\n");
                 snmp_time = 0;
                 s_snmp_launched = 0;
                 eth_set_snmp_flag(0);   // 清除残留请求(完成/超时/网口未就绪)
@@ -406,15 +400,15 @@ void app_deal_com_flag_function(void)
     {
         if (ping_time == 0)
         {
-            DEBUG_ENABLE(DBG_APP_RUNTIME_LOG,"..........start ping info............\n");
+            ESP_LOGD(TAG,"..........start ping info............\n");
             eth_set_ping_status(1);
-            ping_time = HAL_GetTick();
+            ping_time = (uint32_t)(esp_timer_get_time() / 1000);
         }
         else
         {
-            if ((eth_get_ping_status() == 0) || (HAL_GetTick() - ping_time > 10000))
+            if ((eth_get_ping_status() == 0) || ((uint32_t)(esp_timer_get_time() / 1000) - ping_time > 10000))
             {
-                DEBUG_ENABLE(DBG_APP_RUNTIME_LOG,".........end ping info............\n");
+                ESP_LOGD(TAG,".........end ping info............\n");
                 ping_time = 0;
                 sg_sysoperate_t.com_flag.status &= ~COM_FLAG_PING_INFO;
 
@@ -520,13 +514,13 @@ void app_set_send_result_function(send_result_e data)
 /*
 *********************************************************************************************************
 *    函 数 名: app_com_time_function
-*    功能说明: 心跳与周期上报计时（按 HAL_GetTick 实际毫秒差值累加，替代原 10ms 中断自增）
+*    功能说明: 心跳与周期上报计时（按 esp_timer_get_time()/1000 实际毫秒差值累加，替代原 10ms 中断自增）
 *********************************************************************************************************
 */
 void app_com_time_function(void)
 {
     static uint32_t last_ms = 0;
-    uint32_t now_ms = HAL_GetTick();
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
     uint32_t delta = now_ms - last_ms;
     last_ms = now_ms;
     if (delta == 0U || delta > 60000U) return; /* 过滤刚启动未初始化及异常跳变 */
@@ -548,94 +542,50 @@ void app_com_time_function(void)
     }
 }
 
+/*
+*********************************************************************************************************
+*    函 数 名: app_power_ctrl_function
+*    功能说明: 通过控制板 0xD1 控制继电器（平台动作码 1=开 / 2=断 / 3=重启 → 0xD1 status 1/0/2）。
+*              平台 1 基通道号在 ctrl_board_power_ctrl 内换算为 0xD1 的 0 基 port。
+*    形    参: ch  : 通道号 1~3
+*              act : 平台动作码（1=开 / 2=断 / 3=重启）
+*    返 回 值: 0=已下发入队；<0=失败（参数错/忙/链路未通）
+*********************************************************************************************************
+*/
+int app_power_ctrl_function(uint8_t ch, uint8_t act)
+{
+    uint8_t status;
 
-/*
-*********************************************************************************************************
-*    函 数 名: app_set_peripheral_switch
-*    功能说明: 外设开关控制
-*    形    参: 
-*    返 回 值: 
-*********************************************************************************************************
-*/
-void app_set_peripheral_switch(uint8_t cmd, uint8_t data,uint8_t num)
-{
-    switch (cmd) 
+    switch (act)
     {
-        case CONTROL_FAN:
-            break;
-            
-        case CONTROL_OUT_PWR:
-            if (num == 1)
-            {
-                app_report_information_immediately(0);       // 继电器开-立即上报状态
-            }
-            else if(num == 2)
-            {
-                app_report_information_immediately(0);       // 继电器关-立即上报状态
-            }
-            else if(num == 3)
-            {
-                app_opeare_relay_function(data);             // 复位: 实际断/上电在 app_sys_operate_relay() 内立即上报
-            }
-            break;
-        default:
-            break;
+        case 1U:  status = 1U; break; /* 0xD1 闭合 */
+        case 2U:  status = 0U; break; /* 0xD1 断开 */
+        case 3U:  status = 2U; break; /* 0xD1 重启（采集板断电后再上电） */
+        default:  return -1;
     }
-    
-    app_set_reply_parameters_function(cmd,0x01);
-}
-/*
-*********************************************************************************************************
-*    函 数 名: app_opeare_relay_function
-*    功能说明: 操作继电器
-*    形    参: 
-*    返 回 值: 
-*********************************************************************************************************
-*/
-int app_opeare_relay_function(uint8_t num)
-{
-    if (num < 1U || num > RELAY_NUM) return -1;
-    if(sg_sysoperate_t.sys_flag.relay_reset[num-1] == 0)
-    {
-        sg_sysoperate_t.sys_flag.relay_reset[num-1] = 1;
-        return 0;
-    }
-    else
-        return -1;
+    return ctrl_board_power_ctrl(ch, status);
 }
 
-/*
-*********************************************************************************************************
-*    函 数 名: app_set_sys_opeare_function
-*    功能说明: 设置操作任务 - 立即回发
-*    形    参: 
-*    返 回 值: 
-*********************************************************************************************************
-*/
 void app_set_sys_opeare_function(uint8_t cmd, uint8_t data)
 {
     switch(cmd)
     {
         case CR_SINGLE_CAMERA_CONTROL:
-            if(data>=0x01 && data <= RELAY_NUM)
-            {
-                app_opeare_relay_function(data);
-                app_set_reply_parameters_function(CR_SINGLE_CAMERA_CONTROL,0x01);
-            }
-            else
-            {
-                app_set_reply_parameters_function(CR_SINGLE_CAMERA_CONTROL,0x74);
-            }
-            break;
+        {
+            /* 单路摄像头供电重启：经控制板 0xD1 status=2 执行，失败（忙/断链/参数错）回 0x74 */
+            int rc = app_power_ctrl_function(data, 3U);
+            app_set_reply_parameters_function(CR_SINGLE_CAMERA_CONTROL, (rc == 0) ? 0x01 : 0x74);
+        }
+        break;
 
         case CR_POWER_RESETART:
             sg_sysoperate_t.com.return_error = 1;
             /* ACK回传：分配消息 → 组包 → 入队 */
             {
-                send_msg_t *msg = send_msg_alloc(MSG_PRIO_HIGH,sg_sysoperate_t.com.return_cmd,3);
+                send_msg_t *msg = send_msg_alloc(MSG_PRIO_HIGH,cmd,3);
                 if (msg) {
                     com_ack_function(msg->buf, &msg->size,
-                                     sg_sysoperate_t.com.return_cmd,
+                                     cmd,
                                      sg_sysoperate_t.com.return_error);
                     send_msg_enqueue(msg);
                 }
@@ -650,10 +600,10 @@ void app_set_sys_opeare_function(uint8_t cmd, uint8_t data)
             sg_sysoperate_t.com.return_error = 1;
             /* ACK回传 */
             {
-                send_msg_t *msg = send_msg_alloc(MSG_PRIO_HIGH,sg_sysoperate_t.com.return_cmd,3);
+                send_msg_t *msg = send_msg_alloc(MSG_PRIO_HIGH,cmd,3);
                 if (msg) {
                     com_ack_function(msg->buf, &msg->size,
-                                     sg_sysoperate_t.com.return_cmd,
+                                     cmd,
                                      sg_sysoperate_t.com.return_error);
                     send_msg_enqueue(msg);
                 }
@@ -666,10 +616,10 @@ void app_set_sys_opeare_function(uint8_t cmd, uint8_t data)
             sg_sysoperate_t.com.return_error = 1;
             /* ACK回传 */
             {
-                send_msg_t *msg = send_msg_alloc(MSG_PRIO_HIGH,sg_sysoperate_t.com.return_cmd,3);
+                send_msg_t *msg = send_msg_alloc(MSG_PRIO_HIGH,cmd,3);
                 if (msg) {
                     com_ack_function(msg->buf, &msg->size,
-                                     sg_sysoperate_t.com.return_cmd,
+                                     cmd,
                                      sg_sysoperate_t.com.return_error);
                     send_msg_enqueue(msg);
                 }
@@ -683,10 +633,10 @@ void app_set_sys_opeare_function(uint8_t cmd, uint8_t data)
             sg_sysoperate_t.com.return_error = 1;
             /* ACK回传 */
             {
-                send_msg_t *msg = send_msg_alloc(MSG_PRIO_HIGH,sg_sysoperate_t.com.return_cmd,3);
+                send_msg_t *msg = send_msg_alloc(MSG_PRIO_HIGH,cmd,3);
                 if (msg) {
                     com_ack_function(msg->buf, &msg->size,
-                                    sg_sysoperate_t.com.return_cmd,
+                                    cmd,
                                     sg_sysoperate_t.com.return_error);
                     send_msg_enqueue(msg);
                 }
@@ -698,127 +648,6 @@ void app_set_sys_opeare_function(uint8_t cmd, uint8_t data)
     }
 }
 
-/*
-*********************************************************************************************************
-*    函 数 名: app_set_net_operate_relay_id
-*    功能说明: 根据网络重启设置继电器重启
-*    形    参: 
-*    返 回 值: 
-*********************************************************************************************************
-*/
-void app_set_net_operate_relay_id(uint8_t num)
-{
-    if (num >= RELAY_NUM) return;
-    if(sg_sysoperate_t.sys_flag.net_reload_id[num] == 0)
-        sg_sysoperate_t.sys_flag.net_reload_id[num] = 1;
-}
-/*
-*********************************************************************************************************
-*    函 数 名: app_set_net_reload_num
-*    功能说明: 根据网络重启设置继电器重启
-*    形    参: 
-*    返 回 值: 
-*********************************************************************************************************
-*/
-void app_set_net_reload_num(uint8_t num)
-{
-    if (num >= RELAY_NUM) return;
-    if(sg_sysoperate_t.sys_flag.net_reload_num[num] == 0)
-    {
-        if(sg_sysparam_t.threshold.net_reload > 0)
-        {
-            sg_sysoperate_t.sys_flag.net_reload_num[num] = sg_sysparam_t.threshold.net_reload;
-            sg_sysoperate_t.sys_flag.net_reload_id[num] = 1;    
-        }
-        else
-            sg_sysoperate_t.sys_flag.net_reload_times[num] = 0;
-    }
-}
-/*
-*********************************************************************************************************
-*    函 数 名: app_sys_net_operate_relay
-*    功能说明: 根据网络重启设置继电器重启
-*    形    参: 
-*    返 回 值: 
-*********************************************************************************************************
-*/
-void app_sys_net_operate_relay(void)
-{
-    static uint32_t relay_time[RELAY_NUM] = {0};
-    uint32_t current_time = HAL_GetTick();    
-//    uint32_t net_retime_th = sg_sysparam_t.threshold.net_retime * 1000;
-    
-    for(uint8_t i=0;i<RELAY_NUM;i++)
-    {
-        if(sg_sysoperate_t.sys_flag.net_reload_id[i] == 1)
-        {
-            if(sg_sysparam_t.threshold.net_retime == 0)
-                sg_sysoperate_t.sys_flag.net_reload_id[i]    = 0;        
-            else
-            {
-                relay_time[i] = HAL_GetTick();
-//                relay_time[i] = sg_sysparam_t.threshold.net_retime;
-                sg_sysoperate_t.sys_flag.net_reload_id[i] = 2;                            
-            }
-        }
-        else if(sg_sysoperate_t.sys_flag.net_reload_id[i] == 2)
-        {        
-//            relay_time[i]--;
-//            if(relay_time[i] == 0)
-            if((current_time - relay_time[i]) > 5000)
-            {        
-                sg_sysoperate_t.sys_flag.net_reload_id[i]    = 0;            
-                sg_sysoperate_t.sys_flag.net_reload_times[i] = NETWAOK_RELOAD_TIME;
-            }
-        }    
-    }
-}
-/*
-*********************************************************************************************************
-*    函 数 名: app_sys_net_relay_reload_num_times
-*    功能说明: 重启次数计时
-*    形    参: 
-*    返 回 值: 
-*********************************************************************************************************
-*/
-void app_sys_net_relay_reload_num_times(void)
-{
-        for(uint8_t i=0;i<RELAY_NUM;i++)
-        {
-            if(sg_sysoperate_t.sys_flag.net_reload_times[i] > 0) // 下一轮计时
-            {
-            sg_sysoperate_t.sys_flag.net_reload_times[i]--;
-            if(sg_sysoperate_t.sys_flag.net_reload_times[i] == 0)
-            {
-                if((sg_sysoperate_t.sys_flag.net_reload_num[i]-1) > 0) 
-                {
-                    sg_sysoperate_t.sys_flag.net_reload_num[i]--;
-                    sg_sysoperate_t.sys_flag.net_reload_id[i] = 1;
-                }
-                else
-                    sg_sysoperate_t.sys_flag.net_reload_times[i] = 0;
-            }
-        }
-        
-        
-        
-        
-//        if(sg_sysoperate_t.sys_flag.net_reload_num[i] > 0)  // 时间计数
-//        {
-//            sg_sysoperate_t.sys_flag.net_reload_num[i]--;
-//            if(sg_sysoperate_t.sys_flag.net_reload_num[i] == 0)
-//            {
-//                if(sg_sysoperate_t.sys_flag.net_reload_num[i] > 0)
-//                {
-//                    sg_sysoperate_t.sys_flag.net_reload_num[i]--;
-//                    sg_sysoperate_t.sys_flag.net_reload_id[i] = 1;
-//                }
-//                else
-//                    sg_sysoperate_t.sys_flag.net_reload_num[i] = 0;
-//            }
-//        }
-    }
-}
 /*
 *********************************************************************************************************
 *                    参数的配置与获取
@@ -1032,7 +861,6 @@ void app_set_local_network_function(struct local_ip_t param)
     /* 根据变化类型决定复位策略 */
     if (!mac_zero && mac_diff)
     {
-        bsp_WriteCpuFlash_Save(DEVICE_FLASH_STORE, DEVICE_MAC_ADDR, (uint8_t *)param.mac, 6);
         sg_sysoperate_t.save_flag.local_network_reset = LWIP_RESET_ETH;
     }
     else if (ip_diff)
@@ -1580,7 +1408,6 @@ void app_set_device_param_function(struct device_param param)
     memset((uint8_t*)&sg_sysparam_t.device,0,sizeof(struct device_param));
     memcpy((uint8_t*)&sg_sysparam_t.device,&param,sizeof(struct device_param));
     
-    bsp_WriteCpuFlash_Save(DEVICE_FLASH_STORE,DEVICE_ID_ADDR,(uint8_t*)param.id.c,4);
     app_set_save_infor_function(SAVE_FLAG_DEVICE_PARAM);
 }
 
@@ -1686,10 +1513,10 @@ void app_get_current_time(char *time)
     
     sprintf(time,"%04d/%02d/%02d %02d:%02d:%02d",sg_rtctime_t.year,\
                                                 sg_rtctime_t.month,\
-                                                sg_rtctime_t.data,\
+                                                sg_rtctime_t.day,\
                                                 sg_rtctime_t.hour,\
-                                                sg_rtctime_t.min,\
-                                                sg_rtctime_t.sec);
+                                                sg_rtctime_t.minute,\
+                                                sg_rtctime_t.second);
 }
 /*
 *********************************************************************************************************
@@ -1720,28 +1547,28 @@ uint8_t* app_get_report_current_time(uint8_t mode)
     if(mode == 0) {
         sprintf((char*)times,"%04d%02d%02d%02d%02d%02d",sg_rtctime_t.year,
                                                         sg_rtctime_t.month,
-                                                        sg_rtctime_t.data,
+                                                        sg_rtctime_t.day,
                                                         sg_rtctime_t.hour,
-                                                        sg_rtctime_t.min,
-                                                        sg_rtctime_t.sec);
+                                                        sg_rtctime_t.minute,
+                                                        sg_rtctime_t.second);
     } 
     else if(mode == 1) 
     {
         sprintf((char*)times,"%04d%02d%02d%02d%02d%02d",sg_rtctime_t.year,
                                                         sg_rtctime_t.month,
-                                                        sg_rtctime_t.data,
+                                                        sg_rtctime_t.day,
                                                         sg_rtctime_t.hour,
-                                                        sg_rtctime_t.min,
-                                                        sg_rtctime_t.sec);
+                                                        sg_rtctime_t.minute,
+                                                        sg_rtctime_t.second);
         times[14] = sg_rtctime_t.hour%10+'0';
-        times[15] = sg_rtctime_t.min%10+'0';
-        times[16] = sg_rtctime_t.sec%10+'0';
+        times[15] = sg_rtctime_t.minute%10+'0';
+        times[16] = sg_rtctime_t.second%10+'0';
     }
     else if(mode == 2) 
     {
         sprintf((char*)times,"%04d%02d%02d",sg_rtctime_t.year,
                                             sg_rtctime_t.month,
-                                            sg_rtctime_t.data);
+                                            sg_rtctime_t.day);
     } 
     return times;
 }
@@ -2081,7 +1908,7 @@ void app_server_link_status_function(void)
 {
     static uint32_t server_time_ms = 0;
     static uint32_t last_ms = 0;
-    uint32_t now_ms = HAL_GetTick();
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
     uint32_t delta = now_ms - last_ms;
     last_ms = now_ms;
     if (delta > 60000U) delta = 0U;
@@ -2127,43 +1954,6 @@ void app_save_backups_remote_param_function(void)
     sg_backups_t.config_flag = 1;
     
     save_stroage_backups_function(&sg_backups_t); // 存储备份信息
-}
-
-
-/*
-*********************************************************************************************************
-*    函 数 名: app_power_fail_protection_function
-*    功能说明: 掉电保护
-*    形    参: 
-*    返 回 值: 
-*********************************************************************************************************
-*/
-void app_power_fail_protection_function(void)
-{
-    /* 继电器功能已停用 */
-}
-/*
-*********************************************************************************************************
-*    函 数 名: app_power_open_protection_function
-*    功能说明: 打开继电器
-*    形    参: 
-*    返 回 值: 
-*********************************************************************************************************
-*/
-void app_power_open_protection_function(void)
-{
-    /* 继电器功能已停用 */
-}
-/*
-*********************************************************************************************************
-*    函 数 名: app_open_exec_task_function
-*    功能说明: 开关状态执行函数
-*    形    参: 
-*    返 回 值: 
-*********************************************************************************************************
-*/
-void app_open_exec_task_function(void)
-{
 }
 
 /*
@@ -2315,80 +2105,7 @@ void app_set_snmp_ip_function(uint8_t ip[4])
     sg_snmp_oid_t.switch_ip[3] = ip[3];
 
     app_set_save_infor_function(SAVE_FLAG_SNMP_OID);
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: app_sys_operate_relay
-*    功能说明: 继电器重启
-*    形    参: 
-*    返 回 值: 
-*********************************************************************************************************
-*/
-void app_sys_operate_relay(void)
-{
-    static uint32_t relay_timess[RELAY_NUM] = {0};
-    uint32_t current_times = HAL_GetTick();
-    
-    for(uint8_t i=0;i<RELAY_NUM;i++)
-    {
-        if(sg_sysoperate_t.sys_flag.relay_reset[i] == 1)
-        {
-            app_report_information_immediately(0);   // 复位断电-立即上报状态
-            relay_timess[i] = HAL_GetTick();
-            sg_sysoperate_t.sys_flag.relay_reset[i] = 2;
-        }
-        else if(sg_sysoperate_t.sys_flag.relay_reset[i] == 2)
-        {        
-//            relay_time[i]--;Timer_GetTick
-//            if(relay_time[i] == 0)
-            if((current_times - relay_timess[i]) > 15000)
-            {        
-                app_report_information_immediately(0);   // 复位上电-立即上报状态
-                sg_sysoperate_t.sys_flag.relay_reset[i]    = 0;            
-            }
-        }    
-    }
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: app_get_miu_protec_status
-*    功能说明: 获取漏电保护状态
-*    形    参: 无
-*    返 回 值: 漏电保护状态
-*********************************************************************************************************
-*/
-uint8_t app_get_miu_protec_status(void)
-{
-    return alarm_get_miu_protec_status();
-}
-
-/* ==================== 参考工程仅声明未实现的接口补齐（按 P4 当前硬件配置实现） ==================== */
-
-static uint8_t s_app_update_status = 0;
-
-/*
-*********************************************************************************************************
-*    函 数 名: app_sw_control_function
-*    功能说明: 开关控制任务钩子（当前 configUSE_RELAY=0，无开关芯片，空实现）
-*********************************************************************************************************
-*/
-void app_sw_control_function(void)
-{
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: app_detection_collection_param
-*    功能说明: 检测采集数据钩子（传感器采集已由 det_task_function / alarm 任务完成）
-*********************************************************************************************************
-*/
-void app_detection_collection_param(void)
-{
-}
-
-/*
+}static uint8_t s_app_update_status = 0;/*
 *********************************************************************************************************
 *    函 数 名: app_send_data_task_function
 *    功能说明: 将原始数据通过发送队列发出（自动选择在线链路，写出即完成不等 ACK）
@@ -2405,28 +2122,6 @@ void app_send_data_task_function(uint8_t *buf, uint16_t size)
     msg->dst = SEND_DST_AUTO;
     msg->wait_ack = 0;
     (void)send_msg_enqueue(msg);   /* 入队失败时 send_msg_enqueue 内部已归还槽位 */
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: app_detect_function
-*    功能说明: 周期检测钩子（当前无额外应用层轮询项）
-*********************************************************************************************************
-*/
-void app_detect_function(void)
-{
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: app_set_switch_control_function
-*    功能说明: 设置开关状态接口（继电器硬件未启用时忽略）
-*********************************************************************************************************
-*/
-void app_set_switch_control_function(uint8_t mode, uint8_t cmd)
-{
-    (void)mode;
-    (void)cmd;
 }
 
 /*
@@ -2474,28 +2169,6 @@ void app_set_com_time_param_function(uint32_t *time, uint8_t mode)
     app_set_save_infor_function(SAVE_FLAG_COM_PARAMETER);
 }
 
-/*******************************************************************************************************
-*    函 数 名: app_get_vlot_protec_status
-*    功能说明: app_get_vlot_protec_status（业务接口实现）
-*    形    参: 无
-*    返 回 值: uint8_t
-*******************************************************************************************************/
-uint8_t app_get_vlot_protec_status(void)
-{
-    return alarm_get_vlot_protec_status();
-}
-
-/*******************************************************************************************************
-*    函 数 名: app_get_current_status
-*    功能说明: app_get_current_status（业务接口实现）
-*    形    参: 无
-*    返 回 值: uint8_t
-*******************************************************************************************************/
-uint8_t app_get_current_status(void)
-{
-    return alarm_get_current_protec_status();
-}
-
 /*
 *********************************************************************************************************
 *    函 数 名: app_get_network_connect_status
@@ -2511,28 +2184,6 @@ void app_get_network_connect_status(char *buff)
              (unsigned)eth_get_tcp_status(),
              (unsigned)gsm_get_network_connect_status_function(),
              (unsigned)gprs_get_csq_function());
-}
-
-/*******************************************************************************************************
-*    函 数 名: app_set_lwip_reset_status
-*    功能说明: app_set_lwip_reset_status（业务接口实现）
-*    形    参: sta
-*    返 回 值: void
-*******************************************************************************************************/
-void app_set_lwip_reset_status(uint8_t sta)
-{
-    sg_sysoperate_t.sys_flag.lwip_reset = sta;
-}
-
-/*******************************************************************************************************
-*    函 数 名: app_get_lwip_reset_status
-*    功能说明: app_get_lwip_reset_status（业务接口实现）
-*    形    参: 无
-*    返 回 值: uint8_t
-*******************************************************************************************************/
-uint8_t app_get_lwip_reset_status(void)
-{
-    return sg_sysoperate_t.sys_flag.lwip_reset;
 }
 
 /*******************************************************************************************************
@@ -2577,7 +2228,6 @@ void my_app_run_param_init(void)
     sg_sysoperate_t.com.report_time = 0;
     sg_sysoperate_t.com.immediate_save = 0;
     sg_sysoperate_t.save_flag.local_network_reset = LWIP_RESET_NONE;
-    sg_sysoperate_t.sys_flag.lwip_reset = 0;
     app_set_reply_src(SEND_DST_AUTO);
 }
 
@@ -2603,37 +2253,4 @@ void app_set_update_status_function(uint8_t flag)
     s_app_update_status = flag;
 }
 
-/*******************************************************************************************************
-*    函 数 名: app_get_mcb_status
-*    功能说明: app_get_mcb_status（业务接口实现）
-*    形    参: 无
-*    返 回 值: uint8_t
-*******************************************************************************************************/
-uint8_t app_get_mcb_status(void)
-{
-    return 0;
-}
-
-/*******************************************************************************************************
-*    函 数 名: app_get_ln_status
-*    功能说明: app_get_ln_status（业务接口实现）
-*    形    参: 无
-*    返 回 值: uint8_t
-*******************************************************************************************************/
-uint8_t app_get_ln_status(void)
-{
-    return 0;
-}
-
-/*******************************************************************************************************
-*    函 数 名: app_get_pe_status
-*    功能说明: app_get_pe_status（业务接口实现）
-*    形    参: 无
-*    返 回 值: uint8_t
-*******************************************************************************************************/
-uint8_t app_get_pe_status(void)
-{
-    return 0;
-}
-
-/******************************************  (END OF FILE) **********************************************/
+/******************************************  (END OF FILE)  **********************************************/

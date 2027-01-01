@@ -42,7 +42,6 @@ const char *eth_get_local_ip_str(void);
 void eth_task_function(void);                    /* 以太网任务主循环（仅做任务调度） */
 void eth_network_reset_function(void);           /* 网络复位处理 */
 void eth_apply_static_ip_function(void);         /* 从参数区读取固定 IP/掩码/网关/DNS/MAC 并应用到网口 */
-void eth_ping_timer_function(void);              /* ping 定时计数处理 */
 void eth_ping_detection_function(void);          /* 本地网络 ping 检测处理 */
 void eth_tcp_connect_control_function(void);     /* TCP 连接控制 */
 int8_t eth_carema_search_function(void);         /* ONVIF 摄像机搜索、OSD 查询状态机 */

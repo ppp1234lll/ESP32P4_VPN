@@ -2,12 +2,13 @@
  * web_app.js - ESP32-P4 智能网关 Web 前端
  * 架构：esp_http_server + REST JSON (/api/mcu/page, /api/mcu/cmd) + EMBED_FILES 内嵌资源
  * 界面参数：21 个业务页签（238 参数 / 28 按钮）由单片机参考 index.shtml 的 model[1..21] 原样驱动，
- *           另增“4G 流程”只读页签，实时展示 esp_modem AT 初始化 18 步与最近 32 条 AT 指令日志
+ *           另增“4G 流程”只读页签（扩展“切换插卡SIM1 / 切换贴片卡SIM2”按钮，共 30 按钮），
+ *           实时展示 esp_modem AT 初始化 18 步与最近 32 条 AT 指令日志
  * 本地预览：直接双击 web_index.html（file:// 协议）时自动进入预览模式，使用模拟数据渲染全部页面
  */
 'use strict';
 
-var MCU_PAGES = [{"label":"系统参数","btntype":"systemStatus","nodes":[["硬件型号","","no3"],["软件版本号","","no2"],["终端序列号","","no1"]],"btns":[]},{"label":"电量","btntype":"VACollection","nodes":[["总电压(V)","","vol"],["总电流(mA)","","cur"],["总功率(W)","","power"],["总用电量(Wh)","","elec"],["通道1电压(V)","","vol1"],["通道1电流(mA)","","cur1"],["通道1功率(W)","","power1"],["通道1用电量(Wh)","","elec1"],["通道2电压(V)","","vol2"],["通道2电流(mA)","","cur2"],["通道2功率(W)","","power2"],["通道2用电量(Wh)","","elec2"],["通道3电压(V)","","vol3"],["通道3电流(mA)","","cur3"],["通道3功率(W)","","power3"],["通道3用电量(Wh)","","elec3"],["通道4电压(V)","","vol4"],["通道4电流(mA)","","cur4"],["通道4功率(W)","","power4"],["通道4用电量(Wh)","","elec4"],["通道5电压(V)","","vol5"],["通道5电流(mA)","","cur5"],["通道5功率(W)","","power5"],["通道5用电量(Wh)","","elec5"],["通道6电压(V)","","vol6"],["通道6电流(mA)","","cur6"],["通道6功率(W)","","power6"],["通道6用电量(Wh)","","elec6"],["通道7电压(V)","","vol7"],["通道7电流(mA)","","cur7"],["通道7功率(W)","","power7"],["通道7用电量(Wh)","","elec7"],["通道8电压(V)","","vol8"],["通道8电流(mA)","","cur8"],["通道8功率(W)","","power8"],["通道8用电量(Wh)","","elec8"]],"btns":[]},{"label":"开关状态","btntype":"switchStatus","nodes":[["继电器1","","sw1",{"type":"switch"}],["继电器2","","sw2",{"type":"switch"}],["继电器3","","sw3",{"type":"switch"}],["继电器4","","sw4",{"type":"switch"}],["继电器5","","sw5",{"type":"switch"}],["继电器6","","sw6",{"type":"switch"}],["继电器7","","sw7",{"type":"switch"}],["继电器8","","sw8",{"type":"switch"}]],"btns":[]},{"label":"传感器","btntype":"sensorCollection","nodes":[["温度","","temp"],["湿度","","humi"],["箱体姿态","","pose"],["箱门状态","","door"],["防雷器状态","","spd"],["水浸状态","","water"],["漏电","","ld"],["直流电压(V)","","dcin"],["电磁锁","","elock"]],"btns":[]},{"label":"控制器参数","btntype":"controllerData","nodes":[["通信状态","","m_comm"],["数据更新","","m_upd"],["蓄电池电量(%)","","m_soc"],["蓄电池电压(V)","","m_bv"],["蓄电池电流(A)","","m_ba"],["蓄电池功率(W)","","m_bp"],["负载电压(V)","","m_lv"],["负载电流(A)","","m_la"],["负载功率(W)","","m_lp"],["太阳能电压(V)","","m_sv"],["太阳能电流(A)","","m_sa"],["发电功率(W)","","m_sp"],["当日充电量(kWh)","","m_dc"],["累计充电量(kWh)","","m_tc"],["当日用电量(kWh)","","m_dd"],["累计用电量(kWh)","","m_td"],["环境温度(℃)","","m_at"],["机内温度(℃)","","m_dt"],["运行天数","","m_rd"],["昼夜状态","","m_dn"],["充电状态","","m_cs"],["蓄电池状态","","m_bs"],["高温保护","","m_ht"],["过放次数","","m_od"],["充满次数","","m_fc"]],"btns":[]},{"label":"阈值设置","btntype":"ThresholdData","nodes":[["高压(V)","","aa"],["低压(V)","","ab"],["电流(mA)","","ac"],["姿态角度(°)","","ad"],["温度_高","","ae"],["温度_低","","af"],["湿度_高","","ag"],["湿度_低","","ah"],["箱门时间","","ak"],["漏电(mA)","","am"],["重启次数","","bc"],["重启时间","","bd"],["网络延时时间","","N"],["直流高压(V)","","bi"],["直流低压(V)","","bj"],["直流断电(V)","","bk"]],"btns":[["保存","threshold_save"]]},{"label":"北斗定位","btntype":"BeidouData","nodes":[["卫星数量","","bd_num"],["信号强度","","bd_signal"],["定位状态","","bd_status"],["经度","","bd_lon"],["纬度","","bd_lat"],["方向","","bd_dir"]],"btns":[]},{"label":"系统配置","btntype":"systemSetting","nodes":[["同步时间","","a"],["本机ID","","b"],["设备名称","","c"],["登陆密码","","d"],["网络连接状态","","C"],["传输方式","","tran",{"type":"select","options":["有线传输","无线传输","自动切换"]}],["上报间隔时间","","J"]],"btns":[["保存","set_save"]]},{"label":"无线网络","btntype":"gprsSetting","nodes":[["信息强度","","sign"],["模块状态","","gprs"],["通信模式","","mode"],["USB连接","","usb_link"],["ECM IP","","ecm_ip"],["ECM网关","","ecm_gw"],["ECM MAC","","ecm_mac"],["USB速率","","usb_speed"],["平台连接","","server"],["平台地址","","server_addr"],["SIM卡ICCID","","iccid"],["模块型号","","model"],["模块IMEI","","imei"]],"btns":[]},{"label":"4G 流程","btntype":"modemFlow","nodes":[],"btns":[["刷新流程","modem_refresh"],["复位4G模组","modem_reset"],["网络重拨","modem_redial"]]},{"label":"有线网络","btntype":"networkSetting","nodes":[["IP","","e"],["子网掩码","","f"],["网关","","g"],["DNS","","h"],["MAC","","L"],["主网地址1","","i"],["主网地址2","","K"],["组播IP","","O"],["组播端口","","P"],["交换机IP","","bf"]],"btns":[["保存","local_save"]]},{"label":"摄像头参数","btntype":"caremaSetting","nodes":[["摄像机1","","m"],["品牌","","a_b",{"type":"select","options":["海康","大华","其他"]}],["摄像机2","","n"],["品牌","","b_b",{"type":"select","options":["海康","大华","其他"]}],["摄像机3","","o"],["品牌","","c_b",{"type":"select","options":["海康","大华","其他"]}],["摄像机4","","p"],["品牌","","d_b",{"type":"select","options":["海康","大华","其他"]}],["摄像机5","","q"],["品牌","","e_b",{"type":"select","options":["海康","大华","其他"]}],["摄像机6","","r"],["品牌","","f_b",{"type":"select","options":["海康","大华","其他"]}],["检测方式","","camera_tran",{"type":"select","options":["PING方式","端口扫描","RTSP拉流测试"]}]],"btns":[["保存","camera_save"]]},{"label":"摄像机账号","btntype":"carema_user","nodes":[["摄像机1账号","","a1"],["摄像机1密码","","b1"],["摄像机1端口","","c1"],["摄像机2账号","","a2"],["摄像机2密码","","b2"],["摄像机2端口","","c2"],["摄像机3账号","","a3"],["摄像机3密码","","b3"],["摄像机3端口","","c3"],["摄像机4账号","","a4"],["摄像机4密码","","b4"],["摄像机4端口","","c4"],["摄像机5账号","","a5"],["摄像机5密码","","b5"],["摄像机5端口","","c5"],["摄像机6账号","","a6"],["摄像机6密码","","b6"],["摄像机6端口","","c6"]],"btns":[["保存","caremapwd_save"]]},{"label":"4G隧道","btntype":"tunnelSetting","nodes":[["隧道使能","","tun_en",{"type":"select","options":["关闭","开启"]}],["隧道服务器地址","","tun_host"],["隧道服务器端口","","tun_port"],["隧道令牌token","","tun_token"],["转发目标","","tun_target",{"type":"select","options":["本机web","摄像机1","摄像机2","摄像机3","摄像机4","摄像机5","摄像机6"]}],["隧道状态","","tun_state",null,1],["累计拦截次数","","tun_blk",null,1],["累计转发字节","","tun_bytes",null,1]],"btns":[["保存","tunnel_save"],["刷新状态","tunnel_refresh"]]},{"label":"拍照测试","btntype":"cameraPhoto","nodes":[["拍照状态","","photo_state",null,1],["图片大小(byte)","","photo_size",null,1],["最新文件","","photo_path",null,1]],"btns":[["拍照","photo_take"],["刷新状态","photo_refresh"]]},{"label":"加密配置","btntype":"cryptoSetting","nodes":[["加密使能","","crypto_en",{"type":"select","options":["关闭","开启"]}],["加密算法","","crypto_alg",{"type":"select","options":["关闭","SM4(芯片)"]}],["加密模式","","crypto_mode",{"type":"select","options":["ECB","CBC"]}],["SM4密钥(32位hex)","","crypto_key"],["CBC初始向量(32位hex)","","crypto_iv"],["加密芯片状态","","crypto_chip",null,1],["当前算法","","crypto_cur",null,1]],"btns":[["保存","crypto_save"],["刷新状态","crypto_refresh"]]},{"label":"平台配置","btntype":"serverset","nodes":[["内网1地址","","D"],["内网1端口","","E"],["外网1地址","","F"],["外网1端口","","G"],["内网1地址_备份","","ae"],["内网1端口_备份","","af"],["外网1地址_备份","","ag"],["外网1端口_备份","","ah"]],"btns":[["保存","remote_save"]]},{"label":"服务器","btntype":"update_addr","nodes":[["升级url","","ba"],["升级端口","","bb"],["上传url","","bg"],["上传端口","","bh"]],"btns":[["保存","update_save"]]},{"label":"SD存储","btntype":"sdStorage","nodes":[["卡状态","","sd_cd"],["挂载状态","","sd_mnt"],["卡类型","","sd_type"],["卡容量","","sd_cap"],["RCA","","sd_rca"],["CID","","sd_cid"],["文件系统","","sd_fs"],["簇大小","","sd_clu"],["总空间","","sd_total"],["已用空间","","sd_used"],["剩余空间","","sd_free"],["根目录项","","sd_items"],["检测引脚","","sd_pin"]],"btns":[]},{"label":"SNMP配置","btntype":"snmp_set","nodes":[["海康-品牌","","s0_0"],["海康-型号","","s0_1"],["海康-序列号","","s0_2"],["海康-CPU","","s0_3"],["海康-内存","","s0_4"],["海康-码流","","s0_5"],["海康-MAC","","s0_6"],["大华-品牌","","s1_0"],["大华-型号","","s1_1"],["大华-序列号","","s1_2"],["大华-CPU","","s1_3"],["大华-内存","","s1_4"],["大华-码流","","s1_5"],["大华-MAC","","s1_6"],["宇视-品牌","","s2_0"],["宇视-型号","","s2_1"],["宇视-序列号","","s2_2"],["宇视-CPU","","s2_3"],["宇视-内存","","s2_4"],["宇视-码流","","s2_5"],["宇视-MAC","","s2_6"],["光猫-品牌","","s3_0"],["光猫-型号","","s3_1"],["光猫-光功率","","s3_2"],["光猫-端口","","s3_3"],["交换机-品牌","","s4_0"],["交换机-型号","","s4_1"],["交换机-端口","","s4_2"],["交换机-POE","","s4_3"],["交换机-POE功率","","s4_4"]],"btns":[["保存","snmp_save"]]},{"label":"SNMP测试","btntype":"snmp_test","nodes":[["设备类型","","dev_type",{"type":"select","options":["IPC1","IPC2","IPC3","IPC4","IPC5","IPC6","光猫","交换机"]}]],"btns":[["发送","snmp_send"]]},{"label":"系统操作","btntype":"system","nodes":[],"btns":[["系统升级-有线","updatelwip"],["系统升级-无线","updategprs"],["恢复出厂","reset"],["设备重启","reboot"],["擦除存储","eacres"],["摄像机搜索","carema"],["SNMP查摄像机1","snmpcamera1"],["打印日志内容","printlog"],["打印日志文件信息","printloginfo"],["打印mib","printmib"],["清除当前批次","clearcurrent"],["文件上传","uploadfile"],["开锁测试","elock_unlock"]]}];
+var MCU_PAGES = [{"label":"系统参数","btntype":"systemStatus","nodes":[["硬件型号","","no3"],["软件版本号","","no2"],["终端序列号","","no1"]],"btns":[]},{"label":"电量","btntype":"VACollection","nodes":[["总电压(V)","","vol"],["总电流(mA)","","cur"],["总功率(W)","","power"],["总用电量(Wh)","","elec"],["通道1电压(V)","","vol1"],["通道1电流(mA)","","cur1"],["通道1功率(W)","","power1"],["通道1用电量(Wh)","","elec1"],["通道2电压(V)","","vol2"],["通道2电流(mA)","","cur2"],["通道2功率(W)","","power2"],["通道2用电量(Wh)","","elec2"],["通道3电压(V)","","vol3"],["通道3电流(mA)","","cur3"],["通道3功率(W)","","power3"],["通道3用电量(Wh)","","elec3"],["通道4电压(V)","","vol4"],["通道4电流(mA)","","cur4"],["通道4功率(W)","","power4"],["通道4用电量(Wh)","","elec4"],["通道5电压(V)","","vol5"],["通道5电流(mA)","","cur5"],["通道5功率(W)","","power5"],["通道5用电量(Wh)","","elec5"],["通道6电压(V)","","vol6"],["通道6电流(mA)","","cur6"],["通道6功率(W)","","power6"],["通道6用电量(Wh)","","elec6"],["通道7电压(V)","","vol7"],["通道7电流(mA)","","cur7"],["通道7功率(W)","","power7"],["通道7用电量(Wh)","","elec7"],["通道8电压(V)","","vol8"],["通道8电流(mA)","","cur8"],["通道8功率(W)","","power8"],["通道8用电量(Wh)","","elec8"]],"btns":[]},{"label":"开关状态","btntype":"switchStatus","nodes":[["继电器1","","sw1",{"type":"switch"}],["继电器2","","sw2",{"type":"switch"}],["继电器3","","sw3",{"type":"switch"}],["继电器4","","sw4",{"type":"switch"}],["继电器5","","sw5",{"type":"switch"}],["继电器6","","sw6",{"type":"switch"}],["继电器7","","sw7",{"type":"switch"}],["继电器8","","sw8",{"type":"switch"}]],"btns":[]},{"label":"传感器","btntype":"sensorCollection","nodes":[["温度","","temp"],["湿度","","humi"],["箱体姿态","","pose"],["箱门状态","","door"],["防雷器状态","","spd"],["水浸状态","","water"],["漏电","","ld"],["直流电压(V)","","dcin"],["电磁锁","","elock"]],"btns":[]},{"label":"控制器参数","btntype":"controllerData","nodes":[["通信状态","","m_comm"],["数据更新","","m_upd"],["蓄电池电量(%)","","m_soc"],["蓄电池电压(V)","","m_bv"],["蓄电池电流(A)","","m_ba"],["蓄电池功率(W)","","m_bp"],["负载电压(V)","","m_lv"],["负载电流(A)","","m_la"],["负载功率(W)","","m_lp"],["太阳能电压(V)","","m_sv"],["太阳能电流(A)","","m_sa"],["发电功率(W)","","m_sp"],["当日充电量(kWh)","","m_dc"],["累计充电量(kWh)","","m_tc"],["当日用电量(kWh)","","m_dd"],["累计用电量(kWh)","","m_td"],["环境温度(℃)","","m_at"],["机内温度(℃)","","m_dt"],["运行天数","","m_rd"],["昼夜状态","","m_dn"],["充电状态","","m_cs"],["蓄电池状态","","m_bs"],["高温保护","","m_ht"],["过放次数","","m_od"],["充满次数","","m_fc"]],"btns":[]},{"label":"阈值设置","btntype":"ThresholdData","nodes":[["高压(V)","","aa"],["低压(V)","","ab"],["电流(mA)","","ac"],["姿态角度(°)","","ad"],["温度_高","","ae"],["温度_低","","af"],["湿度_高","","ag"],["湿度_低","","ah"],["箱门时间","","ak"],["漏电(mA)","","am"],["重启次数","","bc"],["重启时间","","bd"],["网络延时时间","","N"],["直流高压(V)","","bi"],["直流低压(V)","","bj"],["直流断电(V)","","bk"]],"btns":[["保存","threshold_save"]]},{"label":"北斗定位","btntype":"BeidouData","nodes":[["卫星数量","","bd_num"],["信号强度","","bd_signal"],["定位状态","","bd_status"],["经度","","bd_lon"],["纬度","","bd_lat"],["方向","","bd_dir"]],"btns":[]},{"label":"系统配置","btntype":"systemSetting","nodes":[["同步时间","","a"],["本机ID","","b"],["设备名称","","c"],["登陆密码","","d"],["网络连接状态","","C"],["传输方式","","tran",{"type":"select","options":["有线传输","无线传输","自动切换"]}],["上报间隔时间","","J"]],"btns":[["保存","set_save"]]},{"label":"无线网络","btntype":"gprsSetting","nodes":[["信息强度","","sign"],["模块状态","","gprs"],["通信模式","","mode"],["USB连接","","usb_link"],["ECM IP","","ecm_ip"],["ECM网关","","ecm_gw"],["ECM MAC","","ecm_mac"],["USB速率","","usb_speed"],["平台连接","","server"],["平台地址","","server_addr"],["SIM卡ICCID","","iccid"],["模块型号","","model"],["模块IMEI","","imei"]],"btns":[]},{"label":"4G 流程","btntype":"modemFlow","nodes":[],"btns":[["刷新流程","modem_refresh"],["复位4G模组","modem_reset"],["网络重拨","modem_redial"],["切换插卡SIM1","modem_sim1"],["切换贴片卡SIM2","modem_sim2"]]},{"label":"有线网络","btntype":"networkSetting","nodes":[["IP","","e"],["子网掩码","","f"],["网关","","g"],["DNS","","h"],["MAC","","L"],["主网地址1","","i"],["主网地址2","","K"],["组播IP","","O"],["组播端口","","P"],["交换机IP","","bf"]],"btns":[["保存","local_save"]]},{"label":"摄像头参数","btntype":"caremaSetting","nodes":[["摄像机1","","m"],["品牌","","a_b",{"type":"select","options":["海康","大华","其他"]}],["摄像机2","","n"],["品牌","","b_b",{"type":"select","options":["海康","大华","其他"]}],["摄像机3","","o"],["品牌","","c_b",{"type":"select","options":["海康","大华","其他"]}],["摄像机4","","p"],["品牌","","d_b",{"type":"select","options":["海康","大华","其他"]}],["摄像机5","","q"],["品牌","","e_b",{"type":"select","options":["海康","大华","其他"]}],["摄像机6","","r"],["品牌","","f_b",{"type":"select","options":["海康","大华","其他"]}],["检测方式","","camera_tran",{"type":"select","options":["PING方式","端口扫描","RTSP拉流测试"]}]],"btns":[["保存","camera_save"]]},{"label":"摄像机账号","btntype":"carema_user","nodes":[["摄像机1账号","","a1"],["摄像机1密码","","b1"],["摄像机1端口","","c1"],["摄像机2账号","","a2"],["摄像机2密码","","b2"],["摄像机2端口","","c2"],["摄像机3账号","","a3"],["摄像机3密码","","b3"],["摄像机3端口","","c3"],["摄像机4账号","","a4"],["摄像机4密码","","b4"],["摄像机4端口","","c4"],["摄像机5账号","","a5"],["摄像机5密码","","b5"],["摄像机5端口","","c5"],["摄像机6账号","","a6"],["摄像机6密码","","b6"],["摄像机6端口","","c6"]],"btns":[["保存","caremapwd_save"]]},{"label":"4G隧道","btntype":"tunnelSetting","nodes":[["隧道使能","","tun_en",{"type":"select","options":["关闭","开启"]}],["隧道服务器地址","","tun_host"],["隧道服务器端口","","tun_port"],["隧道令牌token","","tun_token"],["转发目标","","tun_target",{"type":"select","options":["本机web","摄像机1","摄像机2","摄像机3","摄像机4","摄像机5","摄像机6"]}],["隧道状态","","tun_state",null,1],["当前并发路数","","tun_streams",null,1],["累计转发字节","","tun_bytes",null,1]],"btns":[["保存","tunnel_save"],["刷新状态","tunnel_refresh"]]},{"label":"拍照测试","btntype":"cameraPhoto","nodes":[["拍照状态","","photo_state",null,1],["图片大小(byte)","","photo_size",null,1],["最新文件","","photo_path",null,1],["图片上传状态","","upload_state",null,1]],"btns":[["拍照","photo_take"],["刷新状态","photo_refresh"]]},{"label":"加密配置","btntype":"cryptoSetting","nodes":[["加密使能","","crypto_en",{"type":"select","options":["关闭","开启"]}],["加密算法","","crypto_alg",{"type":"select","options":["关闭","SM4(芯片)"]}],["加密模式","","crypto_mode",{"type":"select","options":["ECB","CBC"]}],["SM4密钥(32位hex)","","crypto_key"],["CBC初始向量(32位hex)","","crypto_iv"],["加密芯片状态","","crypto_chip",null,1],["当前算法","","crypto_cur",null,1]],"btns":[["保存","crypto_save"],["刷新状态","crypto_refresh"]]},{"label":"平台配置","btntype":"serverset","nodes":[["内网1地址","","D"],["内网1端口","","E"],["外网1地址","","F"],["外网1端口","","G"],["内网1地址_备份","","ae"],["内网1端口_备份","","af"],["外网1地址_备份","","ag"],["外网1端口_备份","","ah"]],"btns":[["保存","remote_save"]]},{"label":"服务器","btntype":"update_addr","nodes":[["升级url","","ba"],["升级端口","","bb"],["上传url","","bg"],["上传端口","","bh"]],"btns":[["保存","update_save"]]},{"label":"SD存储","btntype":"sdStorage","nodes":[["卡状态","","sd_cd"],["挂载状态","","sd_mnt"],["卡类型","","sd_type"],["卡容量","","sd_cap"],["RCA","","sd_rca"],["CID","","sd_cid"],["文件系统","","sd_fs"],["簇大小","","sd_clu"],["总空间","","sd_total"],["已用空间","","sd_used"],["剩余空间","","sd_free"],["根目录项","","sd_items"],["检测引脚","","sd_pin"]],"btns":[]},{"label":"SNMP配置","btntype":"snmp_set","nodes":[["海康-品牌","","s0_0"],["海康-型号","","s0_1"],["海康-序列号","","s0_2"],["海康-CPU","","s0_3"],["海康-内存","","s0_4"],["海康-码流","","s0_5"],["海康-MAC","","s0_6"],["大华-品牌","","s1_0"],["大华-型号","","s1_1"],["大华-序列号","","s1_2"],["大华-CPU","","s1_3"],["大华-内存","","s1_4"],["大华-码流","","s1_5"],["大华-MAC","","s1_6"],["宇视-品牌","","s2_0"],["宇视-型号","","s2_1"],["宇视-序列号","","s2_2"],["宇视-CPU","","s2_3"],["宇视-内存","","s2_4"],["宇视-码流","","s2_5"],["宇视-MAC","","s2_6"],["光猫-品牌","","s3_0"],["光猫-型号","","s3_1"],["光猫-光功率","","s3_2"],["光猫-端口","","s3_3"],["交换机-品牌","","s4_0"],["交换机-型号","","s4_1"],["交换机-端口","","s4_2"],["交换机-POE","","s4_3"],["交换机-POE功率","","s4_4"]],"btns":[["保存","snmp_save"]]},{"label":"SNMP测试","btntype":"snmp_test","nodes":[["设备类型","","dev_type",{"type":"select","options":["IPC1","IPC2","IPC3","IPC4","IPC5","IPC6","光猫","交换机"]}]],"btns":[["发送","snmp_send"]]},{"label":"系统操作","btntype":"system","nodes":[],"btns":[["系统升级-有线","updatelwip"],["系统升级-无线","updategprs"],["恢复出厂","reset"],["设备重启","reboot"],["擦除存储","eacres"],["摄像机搜索","carema"],["SNMP查摄像机1","snmpcamera1"],["打印日志内容","printlog"],["打印日志文件信息","printloginfo"],["打印mib","printmib"],["清除当前批次","clearcurrent"],["文件上传","uploadfile"],["开锁测试","elock_unlock"]]}];
 
 var IS_FILE_PREVIEW = (window.location.protocol === 'file:');
 var g_preview_mode = IS_FILE_PREVIEW;
@@ -44,7 +45,8 @@ var RO_PAGES = {
 /* 可编辑页中额外标记为只读的字段（与单片机参考语义一致） */
 var RO_FIELDS = {
     systemSetting: { C: true },
-    serverset: { ae: true, af: true, ag: true, ah: true }
+    serverset: { ae: true, af: true, ag: true, ah: true },
+    tunnelSetting: { tun_target: true }
 };
 
 /* 每 2 秒自动轮询的页面配置：all=整页刷新；keys=只刷指定字段；extra=只刷附加状态卡 */
@@ -59,7 +61,7 @@ var POLL_PAGES = {
     sdStorage: { all: true },
     cameraPhoto: { all: true },
     systemSetting: { keys: ['C'] },
-    tunnelSetting: { keys: ['tun_state', 'tun_blk', 'tun_bytes'] },
+    tunnelSetting: { keys: ['tun_target', 'tun_state', 'tun_streams', 'tun_bytes'] },
     snmp_test: { extra: true },
     system: { extra: true }
 };
@@ -78,8 +80,8 @@ var GROUPS = {
         { title: '时间与数据传输', keys: ['a', 'tran', 'J'] }
     ],
     tunnelSetting: [
-        { title: '隧道参数（修改后点击“保存”生效）', keys: ['tun_en', 'tun_host', 'tun_port', 'tun_token', 'tun_target'] },
-        { title: '隧道运行状态（只读）', keys: ['tun_state', 'tun_blk', 'tun_bytes'] }
+        { title: '隧道参数（修改后点击“保存”生效）', keys: ['tun_en', 'tun_host', 'tun_port', 'tun_token'] },
+        { title: '转发目标与运行状态（只读，转发目标随 PC 助手所选通道自动同步）', keys: ['tun_target', 'tun_state', 'tun_streams', 'tun_bytes'] }
     ],
     cryptoSetting: [
         { title: 'SM4 加密参数配置', keys: ['crypto_en', 'crypto_alg', 'crypto_mode', 'crypto_key', 'crypto_iv'] },
@@ -113,7 +115,7 @@ var FIELD_HINTS = {
         d: '显示 ****** 表示保持原密码；输入新密码须为 8~12 位含大小写字母和数字'
     },
     ThresholdData: { ak: '格式 HH:MM-HH:MM，例如 07:00-19:00' },
-    tunnelSetting: { tun_target: '选“本机web”之外的目标时，对应摄像机须已配置 IP' }
+    tunnelSetting: { tun_target: '只读：随 PC 预览助手所选通道自动同步（页面每 2 秒自动刷新），无需在此设置' }
 };
 
 /* 提交整页参数的动作指令 */
@@ -133,7 +135,9 @@ var CONFIRM_TEXT = {
     updatelwip: '确认启动“有线网络系统升级”？升级过程中请勿断电或断网。',
     updategprs: '确认启动“4G 无线系统升级”？升级过程中请勿断电。',
     modem_reset: '确认复位 4G 模组？模组将重新开机并依次执行全部 AT 初始化流程。',
-    modem_redial: '确认重新激活 PDP 并重连平台 TCP？'
+    modem_redial: '确认重新激活 PDP 并重连平台 TCP？',
+    modem_sim1: '确认切换到外置插卡 SIM1（USIM0）？模组将关闭当前数据连接，重新选卡并注册网络。',
+    modem_sim2: '确认切换到贴片卡 SIM2（USIM1）？模组将关闭当前数据连接，重新选卡并注册网络。'
 };
 
 function el(id) { return document.getElementById(id); }
@@ -204,6 +208,7 @@ function apiRequest(method, url, bodyObj) {
 /* ------------------------------- 本地双击预览模拟器 ------------------------------- */
 var Preview = {
     mock: {},
+    simSlot: 0,                 /* 预览模式当前 SIM 卡槽：0=外置插卡 SIM1，1=贴片卡 SIM2 */
     simLogged: false,
     simDefaultPwd: true,        /* 预览模式默认模拟出厂未改密码状态，首次登录触发强制改密 */
     ensurePage: function (bt) {
@@ -214,6 +219,14 @@ var Preview = {
         var self = this;
         return new Promise(function (resolve, reject) {
             setTimeout(function () {
+                if (url === '/api/ota' && method === 'GET') {
+                    resolve({ ok: true, mode: 0, state: 0, channel_rndis: false, error_code: 0, written: 0, total: 0, percent: 0, running: false, message: '预览模式模拟数据（未连接设备）', run_part: 'ota_0', boot_part: 'ota_0', next_part: 'ota_1', part_size: 2097152, version: '1.1.0.20261226' });
+                    return;
+                }
+                if ((url === '/api/ota/url' || url === '/api/ota/cancel') && method === 'POST') {
+                    resolve({ ok: true });
+                    return;
+                }
                 if (url === '/api/auth/login' && method === 'POST') {
                     self.simLogged = true;
                     resolve({ ok: true, token: 'preview-token', default_password: self.simDefaultPwd, must_change_password: self.simDefaultPwd });
@@ -274,22 +287,27 @@ var Preview = {
                         snmp_save: 'SNMP OID 已模拟保存',
                         snmp_send: 'SNMP 查询已模拟发送（请查看下方结果区）',
                         photo_take: '拍照成功，已保存到 SD 卡（预览模式为模拟图片）',
-                        switch: '已触发对应通道断电复位模拟（预览模式）',
+                        switch: '已触发对应继电器动作（预览模式模拟）',
                         reboot: '设备将在 1 秒后重启（预览模式不执行真实重启）',
                         reset: '已执行恢复出厂参数设置（预览模式）',
                         modem_refresh: '已刷新 4G 流程状态（预览模式）',
                         modem_reset: '已模拟复位 4G 模组并重新执行初始化流程（预览模式）',
-                        modem_redial: '已模拟 PDP 重拨与平台重连（预览模式）'
+                        modem_redial: '已模拟 PDP 重拨与平台重连（预览模式）',
+                        modem_sim1: '已模拟切换到外置插卡 SIM1（预览模式）',
+                        modem_sim2: '已模拟切换到贴片卡 SIM2（预览模式）'
                     };
+                    if (cmd === 'modem_sim1') self.simSlot = 0;
+                    if (cmd === 'modem_sim2') self.simSlot = 1;
                     if (cmd === 'switch') {
                         if (!self._sw) self._sw = {};
                         for (var i = 1; i <= 8; i++) {
+                            var act = Number(body['sw' + i + '_act']);
                             var v = body['sw' + i + '_switch'];
-                            if (String(v) === '1') self._sw[i] = 1;
+                            if (act === 1) self._sw[i] = 1;
+                            else if (act === 2) self._sw[i] = 0;
+                            else if (act === 3) self._sw[i] = self._sw[i] ? 0 : 1;
+                            else if (String(v) === '1') self._sw[i] = 1;
                         }
-                        (function (swRef) {
-                            setTimeout(function () { swRef._sw = {}; }, 4000);
-                        })(self);
                     }
                     if (cmd === 'reset') {
                         /* 恢复出厂后清空预览缓存，重新按出厂默认参数填充 */
@@ -342,18 +360,19 @@ var Preview = {
     },
     /* 本地预览模式下的 4G 流程快照（18 步名称与 gsm_flow.c 保持一致） */
     modemFlowData: function () {
+        var slot = this.simSlot ? 1 : 0;
         var names = [
             '开机上电 (BOOT)', 'AT 通信检测 (ATE0)', '选择 SIM 卡槽', 'SIM 卡就绪 (CPIN)',
             '读取 ICCID', '协议栈使能 (CFUN)', '网络注册 (CEREG)', '同步模组时间 (CCLK)',
             '查询 PDP 状态 (CGACT?)', '激活 PDP (CGACT=1,1)', '获取本地 IP (CGPADDR)',
             '查询模块型号 (CGMM)', '查询模块 IMEI (CGSN)', '查询信号强度 (CSQ)',
-            '平台 TCP 连接 (PPP/Socket)', '平台数据收发 (PPP Socket)', '断链与复位处理', '模组初始化完成 (READY)'
+            '平台 TCP 连接 (RNDIS/Socket)', '平台数据收发 (RNDIS Socket)', '断链与复位处理', '模组初始化完成 (READY)'
         ];
         var details = [
-            '模组 UART4 115200 已就绪', 'ATE0 应答 OK', 'USIM0 外置卡已选中', '+CPIN: READY',
-            '*ICCID: "89860012345678901234"', '+CFUN: 1', '+CEREG: 0,1', '26/12/28,12:00:00+32',
+            '模组 UART4 115200 已就绪', 'ATE0 应答 OK', slot === 1 ? 'USIM1 贴片卡已选中' : 'USIM0 外置卡已选中', '+CPIN: READY',
+            slot === 1 ? '*ICCID: "898604681523C0037582"' : '*ICCID: "898604681523C0037581"', '+CFUN: 1', '+CEREG: 0,1', '26/12/28,12:00:00+32',
             '+CGACT: 1,0', 'OK', '10.12.34.56', '+CGMM: ML3530',
-            '+CGSN: 861234567890123', '+CSQ: 26,99', 'PPP 获得 IP 10.12.34.56', 'socket 链路 0 收发正常',
+            '+CGSN: 861234567890123', '+CSQ: 26,99', 'RNDIS DHCP 获得 IP 192.168.10.2', 'socket 链路 0 收发正常',
             '无断链记录', '全部初始化流程完成'
         ];
         var steps = names.map(function (n, i) {
@@ -366,8 +385,8 @@ var Preview = {
             ['AT+CGACT?', '+CGACT: 1,0', 0], ['AT+CGDCONT=1,"IP","CMIOT"', 'OK', 0],
             ['AT+CGACT=1,1', 'OK', 0], ['AT+CGPADDR=1', '+CGPADDR: 1,10.12.34.56', 0],
             ['AT+CGMM', '+CGMM: ML3530', 0], ['AT+CGSN', '+CGSN: 861234567890123', 0],
-            ['AT+CSQ', '+CSQ: 26,99', 0], ['ATD*99#', 'CONNECT (PPP 数据模式)', 0],
-            ['PPP + lwIP socket connect/send', 'socket 0 已连接并收发 24 字节', 0]
+            ['AT+CSQ', '+CSQ: 26,99', 0], ['AT+MDIALUP=1,1', 'OK (USB RNDIS 拨号)', 0],
+            ['RNDIS + lwIP socket connect/send', 'socket 0 已连接并收发 24 字节', 0]
         ];
         var atLog = cmds.map(function (c, i) {
             return { seq: i + 1, time_ms: (i + 1) * 230, cmd: c[0], rsp: c[1], result: c[2] };
@@ -375,9 +394,9 @@ var Preview = {
         return {
             flow_state: 1, current_step: 15, current_step_name: names[15],
             sim_state: 1, net_state: 1, tcp_state: 1, pdp_state: 1,
-            csq: 26, cereg: 1, sim_slot: 0,
+            csq: 26, cereg: 1, sim_slot: slot,
             generation: 1, reset_count: 0, urc_count: 18, at_seq: atLog.length, uptime_ms: 184000,
-            ip: '10.12.34.56', ccid: '89860012345678901234', imei: '861234567890123',
+            ip: '10.12.34.56', ccid: slot === 1 ? '898604681523C0037582' : '898604681523C0037581', imei: '861234567890123',
             model: 'ML3530（预览）', firmware: 'ML3530-V2.1', cclk: '26/12/28,12:00:00+32',
             server_addr: '47.104.250.225:6012', last_error: '',
             steps: steps, at_log: atLog
@@ -404,10 +423,10 @@ function sampleData(bt) {
         VACollection: { vol: '0.00', cur: '0.00', power: '0.00', elec: '0.00' },
         sensorCollection: { temp: '0.00℃', humi: '0.0%', pose: '0', door: '关闭', spd: '正常', water: '正常', ld: '0 mA', dcin: '0.00', elock: '已锁定' },
         BeidouData: { bd_num: '0', bd_signal: '0.0 (HDOP)', bd_status: '未定位', bd_lon: '0.000000', bd_lat: '0.000000', bd_dir: '--' },
-        gprsSetting: { sign: '--', gprs: '未注册', mode: 'AT指令 (esp_modem)', usb_link: '未使用（UART AT模式）', ecm_ip: '--', ecm_gw: '--', ecm_mac: '--', usb_speed: '--', server: '未连接', server_addr: '47.104.250.225:6012', iccid: '', model: 'ML353', imei: '' },
+        gprsSetting: { sign: '--', gprs: '未注册', mode: 'USB RNDIS (UART AT)', usb_link: '未连接', ecm_ip: '--', ecm_gw: '--', ecm_mac: '--', usb_speed: 'USB FS 12Mbps', server: '未连接', server_addr: '47.104.250.225:6012', iccid: '', model: 'ML353', imei: '' },
         networkSetting: { e: '192.168.1.30', f: '255.255.255.0', g: '192.168.1.1', h: '114.114.114.114', L: '02-00-00-00-00-01', i: '0.0.0.0', K: '0.0.0.0', O: '239.255.255.249', P: '65000', bf: '0.0.0.0' },
         caremaSetting: { m: '0.0.0.0', n: '0.0.0.0', o: '0.0.0.0', p: '0.0.0.0', q: '0.0.0.0', r: '0.0.0.0', a_b: 0, b_b: 0, c_b: 0, d_b: 0, e_b: 0, f_b: 0, camera_tran: 0 },
-        tunnelSetting: { tun_en: 1, tun_host: '47.95.22.96', tun_port: 7100, tun_token: '9f3c7a1e5b2d', tun_target: 0, tun_state: '未启用', tun_blk: 0, tun_bytes: 0 },
+        tunnelSetting: { tun_en: 1, tun_host: '47.95.22.96', tun_port: 7100, tun_token: '9f3c7a1e5b2d', tun_target: 0, tun_state: '未启用', tun_streams: 0, tun_bytes: 0 },
         cameraPhoto: { photo_state: '--', photo_size: 0, photo_path: '--' },
         cryptoSetting: { crypto_en: 0, crypto_alg: 1, crypto_mode: 0, crypto_key: '31323334353637383930616263646566', crypto_iv: '00000000000000000000000000000000', crypto_chip: '离线（未挂载SM4芯片）', crypto_cur: 'SM4' },
         serverset: { D: '47.104.250.225', E: 6012, F: '47.104.250.225', G: 6012, ae: '47.104.250.225', af: 6012, ag: '47.104.250.225', ah: 6012 },
@@ -545,12 +564,29 @@ function renderSpecialPageBody(page) {
     if (bt === 'switchStatus') {
         var scards = '';
         for (var i = 1; i <= 8; i++) {
-            scards += '<div class="switch-card"><div><div class="switch-title">继电器 ' + i + '</div>' +
-                '<div class="hint">' + (i <= 6 ? '点击触发 15s 断电复位脉冲' : '超出本机 6 路输出范围') + '</div></div>' +
-                '<div class="mc-switch-line"><button type="button" class="mc-switch" id="sw-btn-sw' + i + '" onclick="MCU.onSwitchToggle(\'sw' + i + '\')"><span class="mc-knob"></span></button>' +
-                '<input type="hidden" data-key="sw' + i + '" value="0"><span class="mc-switch-txt" id="sw-txt-sw' + i + '">关</span></div></div>';
+            var ctl = (i <= 3);
+            var actBtns = '';
+            if (ctl) {
+                actBtns = '<div class="relay-actions">' +
+                    '<button type="button" class="btn btn-sm btn-primary" onclick="MCU.onRelayAct(' + i + ',1)">开</button>' +
+                    '<button type="button" class="btn btn-sm" onclick="MCU.onRelayAct(' + i + ',2)">关</button>' +
+                    '<button type="button" class="btn btn-sm btn-danger" onclick="MCU.onRelayAct(' + i + ',3)">重启</button>' +
+                    '</div>';
+            } else {
+                actBtns = '<div class="relay-actions">' +
+                    '<button type="button" class="btn btn-sm" disabled>开</button>' +
+                    '<button type="button" class="btn btn-sm" disabled>关</button>' +
+                    '<button type="button" class="btn btn-sm" disabled>重启</button>' +
+                    '</div>';
+            }
+            scards += '<div class="switch-card" id="relay-card-sw' + i + '">' +
+                '<div class="relay-head"><div><div class="switch-title">继电器 ' + i + '</div>' +
+                '<div class="hint">' + (ctl ? '开=吸合 / 关=断开 / 重启=断电 15s 复位' : '超出本机控制板 3 路输出范围') + '</div></div>' +
+                '<div class="mc-switch-line"><input type="hidden" data-key="sw' + i + '" value="0">' +
+                '<span class="mc-switch-txt" id="sw-txt-sw' + i + '">当前：关</span></div></div>' +
+                actBtns + '</div>';
         }
-        return '<div class="alert alert-info">单片机参考固件中本体继电器开关已停用；本 ESP32-P4 板对前 6 路点击开关会执行真实的断电 15 秒复位（摄像机重启）动作。</div>' +
+        return '<div class="alert alert-info">本 ESP32-P4 板经控制板 0xD1 控制前 3 路继电器，每路支持三种动作：“开”吸合供电、“关”断开放电、“重启”执行真实的断电 15 秒复位（摄像机重启）动作；第 4~8 路未接控制板输出。</div>' +
             '<div class="switch-grid">' + scards + '</div>';
     }
     var html = renderGroupsHtml(page);
@@ -590,16 +626,36 @@ function renderSpecialPageBody(page) {
             '<div class="kv-item"><span class="k">电磁锁状态</span><span class="v" data-extra-key="sys_elock">--</span></div>' +
             '<div class="kv-item"><span class="k">有线平台 TCP</span><span class="v" data-extra-key="sys_eth_tcp">--</span></div>' +
             '</div></div>' +
+            '<div class="card mt16"><div class="card-title">OTA 固件升级（写入备用分区，成功校验后才切换启动）</div>' +
+            '<div class="kv-grid">' +
+            '<div class="kv-item"><span class="k">升级状态</span><span class="v" id="ota-state-text">--</span></div>' +
+            '<div class="kv-item"><span class="k">进度</span><span class="v" id="ota-progress-text">--</span></div>' +
+            '<div class="kv-item wide-kv"><span class="k">分区 / 版本</span><span class="v" id="ota-part-text">--</span></div>' +
+            '<div class="kv-item wide-kv"><span class="k">详细信息</span><span class="v" id="ota-msg-text">--</span></div>' +
+            '</div>' +
+            '<div style="background:#e5e7eb;border-radius:6px;height:12px;overflow:hidden;margin:10px 0 16px">' +
+            '<div id="ota-progress-bar" style="background:#2563eb;height:100%;width:0%;transition:width .3s"></div></div>' +
+            '<div class="hint" style="margin-bottom:6px">方式一：本机网页直传标准固件（直接选择编译生成的 Demo.bin，不要选压缩包）</div>' +
+            '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:14px">' +
+            '<input type="file" id="ota-file-input" accept=".bin,application/octet-stream">' +
+            '<button type="button" class="btn btn-primary" onclick="MCU.startOtaUpload()">上传并升级</button></div>' +
+            '<div class="hint" style="margin-bottom:6px">方式二：从 HTTP 地址拉取标准 Demo.bin（支持 http://，不支持 https://）</div>' +
+            '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">' +
+            '<input type="text" id="ota-url-input" placeholder="http://192.168.1.10:8080/Demo.bin" style="flex:1;min-width:220px">' +
+            '<select id="ota-url-channel"><option value="auto">自动选网</option><option value="eth">有线网络</option><option value="gprs">4G 网络</option></select>' +
+            '<button type="button" class="btn btn-primary" onclick="MCU.startOtaUrl()">URL 拉取升级</button>' +
+            '<button type="button" class="btn btn-danger" onclick="MCU.cancelOta()">取消升级</button></div></div>' +
             '<div class="card mt16"><div class="card-title">操作说明</div><div class="hint">' +
-            '• “系统升级-有线 / 无线”启动 OTA 升级任务；升级与“文件上传”的进度请观察串口日志。<br>' +
+            '• “系统升级-有线 / 无线”从升级服务器拉取 info.txt + crc.bin；升级进度与结果实时显示在上方“OTA 固件升级”卡片。<br>' +
+            '• 本机上传或 URL 拉取成功后设备会自动重启并切换分区；若下载失败、校验失败或被取消，仍从原固件正常启动。<br>' +
             '• “打印日志内容 / 打印日志文件信息 / 打印mib”输出到设备串口控制台；登录本 Web 后也可查看状态。<br>' +
             '• “擦除存储”在本机映射为擦除内部 logs 日志分区后自动重启（不擦除 NVS 参数区）；“摄像机搜索”触发 ONVIF 搜索，结果可在“摄像头参数”页查看。</div></div>';
     } else if (bt === 'controllerData') {
         html = '<div class="alert alert-info">本机未连接太阳能控制器，以下 25 项参数与单片机参考固件一致显示“不支持”。</div>' + html;
     } else if (bt === 'gprsSetting') {
-        html = '<div class="alert alert-info">本机 4G 模组采用 UART AT 通信方式（espressif/esp_modem 组件），USB ECM 网卡相关字段与单片机非 ECM 配置一致，显示“--”或提示未启用；完整初始化步骤与 AT 指令日志请查看“4G 流程”页签。</div>' + html;
+        html = '<div class="alert alert-info">本机 4G 模组数据面采用 USB RNDIS 网卡（USB FS，GPIO26/27），AT 控制通道为 UART4（espressif/esp_modem 组件）；上方“ECM IP / ECM网关 / ECM MAC”字段在本模式下展示实际 RNDIS 网卡的 IP、网关与 MAC；完整初始化步骤与 AT 指令日志请查看“4G 流程”页签。</div>' + html;
     } else if (bt === 'modemFlow') {
-        html = '<div class="alert alert-info">4G 模组每个流程（开机 → AT 检测 → 选卡 → SIM → ICCID → CFUN → CEREG → CCLK → CGACT → PDP → IP → 型号/IMEI → CSQ → 平台 TCP → 数据收发 → 断链复位）实时展示，数据每 2 秒自动刷新。</div>' +
+        html = '<div class="alert alert-info">4G 模组每个流程（开机 → AT 检测 → 选卡 → SIM → ICCID → CFUN → CEREG → CCLK → CGACT → PDP → IP → 型号/IMEI → CSQ → 平台 TCP → 数据收发 → 断链复位）实时展示，数据每 2 秒自动刷新。点击页面右上角“切换插卡SIM1 / 切换贴片卡SIM2”可手动切换外置插卡与贴片卡（切换后模组重新选卡注册，首选卡槽掉电保存）。</div>' +
             '<div class="card mt16"><div class="card-title">模组实时状态（参考“无线网络”字段）</div><div id="modem-flow-summary" class="kv-grid"></div></div>' +
             '<div class="card mt16"><div class="card-title">4G 初始化与平台通信流程（18 步）</div><div id="modem-flow-steps" class="flow-steps"></div></div>' +
             '<div class="card mt16"><div class="card-title">AT 指令实时日志（最近 32 条）</div>' +
@@ -635,7 +691,9 @@ function fillFieldsInRoot(root, data, keysFilter) {
             var btn = el('sw-btn-' + key);
             var txt = el('sw-txt-' + key);
             if (btn) btn.classList.toggle('on', on);
-            if (txt) txt.textContent = on ? '复位中/开' : '关';
+            if (txt) txt.textContent = on ? '当前：开' : '当前：关';
+            var card = el('relay-card-' + key);
+            if (card) card.classList.toggle('relay-on', on);
             continue;
         }
         if (inp.tagName === 'INPUT' || inp.tagName === 'SELECT') {
@@ -715,7 +773,8 @@ function renderModemFlow(d) {
         ['本地 IP', esc(d.ip || '--')],
         ['平台连接', Number(d.tcp_state) === 1 ? '<span class="badge badge-green">已连接</span>' : '<span class="badge badge-amber">未连接</span>'],
         ['平台地址', esc(d.server_addr || '--')],
-        ['SIM 卡槽', Number(d.sim_slot) === 1 ? '贴片卡 SIM2 (USIM1)' : '外置卡 SIM1 (USIM0)'],
+        ['SIM 卡槽', Number(d.sim_slot) === 0 ? '外置卡 SIM1 (USIM0)' :
+                    (Number(d.sim_slot) === 1 ? '贴片卡 SIM2 (USIM1)' : '未确定')],
         ['SIM 卡 ICCID', esc(d.ccid || '--')],
         ['模块型号', esc(d.model || '--')],
         ['固件版本', esc(d.firmware || '--')],
@@ -760,6 +819,109 @@ var MCU = {
             if (!silent) toast('读取 4G 流程失败：' + err.message, 'err');
         });
     },
+    loadOtaStatus: function (silent) {
+        var stNames = ['空闲', '升级中', '成功', '失败'];
+        var modeNames = ['-', '有线服务器', '4G 服务器', 'URL 拉取', '本机上传'];
+        return apiRequest('GET', '/api/ota').then(function (d) {
+            var stateEl = el('ota-state-text');
+            if (!stateEl) return;
+            var st = Number(d.state) || 0;
+            var pct = Number(d.percent) || 0;
+            var txt = (stNames[st] || String(st)) + '（' + (modeNames[d.mode] || ('模式' + d.mode)) + '）';
+            if (st === 1 && Number(d.total) > 0) txt += ' ' + pct + '%';
+            stateEl.textContent = txt;
+            el('ota-progress-text').textContent = (Number(d.total) > 0 ? pct + '%' : (Number(d.written) > 0 ? (Math.round(Number(d.written) / 1024) + ' KB') : '--')) +
+                '（已写 ' + Number(d.written || 0).toLocaleString() + ' B' + (Number(d.total) > 0 ? ' / 共 ' + Number(d.total).toLocaleString() + ' B' : '') + '）';
+            el('ota-part-text').textContent = '运行 ' + (d.run_part || '-') + ' / 下次启动 ' + (d.boot_part || '-') +
+                ' / 升级目标 ' + (d.next_part || '-') + '（分区上限 ' + (Math.round(Number(d.part_size || 0) / 10485.76) / 100) + ' MB），版本 ' + (d.version || '--');
+            var msg = d.message || '';
+            if (d.error_code && st === 3) msg = '[错误码 ' + d.error_code + '] ' + msg;
+            el('ota-msg-text').textContent = msg || '--';
+            el('ota-progress-bar').style.width = (Number(d.total) > 0 ? pct : (st === 1 ? 5 : (st === 2 ? 100 : 0))) + '%';
+            el('ota-progress-bar').style.background = (st === 3) ? '#dc2626' : ((st === 2) ? '#16a34a' : '#2563eb');
+        }).catch(function (err) {
+            if (!silent) toast('读取 OTA 状态失败：' + err.message, 'err');
+        });
+    },
+    startOtaUpload: function () {
+        var self = this;
+        var inp = el('ota-file-input');
+        var f = (inp && inp.files && inp.files[0]) ? inp.files[0] : null;
+        if (!f) { toast('请先选择固件文件 Demo.bin', 'err'); return; }
+        if (!/\.bin$/i.test(f.name)) { toast('请上传未压缩的 .bin 固件（build/Demo.bin）', 'err'); return; }
+        if (f.size < 256 || f.size > 2 * 1024 * 1024) { toast('固件大小异常（须小于 OTA 分区 2MB）', 'err'); return; }
+        if (!window.confirm('确认上传 ' + f.name + '（' + Math.round(f.size / 1024) + ' KB）并升级固件？升级成功后设备将自动重启。')) return;
+        self._uploading = true;
+        var bar = el('ota-progress-bar');
+        var stText = el('ota-state-text');
+        var pgText = el('ota-progress-text');
+        if (stText) stText.textContent = '本机上传中…';
+        var xhr = new XMLHttpRequest();
+        xhr.open('POST', '/api/ota/upload', true);
+        xhr.timeout = 180000;
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        var tok = getToken();
+        if (tok) xhr.setRequestHeader('Authorization', 'Bearer ' + tok);
+        xhr.upload.onprogress = function (ev) {
+            if (ev.lengthComputable && bar && pgText) {
+                var p = Math.round(ev.loaded * 100 / ev.total);
+                bar.style.width = p + '%';
+                bar.style.background = '#2563eb';
+                pgText.textContent = '网络发送 ' + p + '%（' + Math.round(ev.loaded / 1024) + ' / ' + Math.round(ev.total / 1024) + ' KB），设备端同步写入 Flash';
+            }
+        };
+        xhr.onload = function () {
+            self._uploading = false;
+            var d = null;
+            try { d = JSON.parse(xhr.responseText); } catch (e) {}
+            if (xhr.status >= 200 && xhr.status < 300 && d && d.ok) {
+                if (bar) { bar.style.width = '100%'; bar.style.background = '#16a34a'; }
+                if (stText) stText.textContent = '上传校验成功，设备即将重启（约 3~10 秒后恢复）';
+                toast('固件校验通过，设备即将重启升级！', 'ok');
+                setTimeout(function () { self.loadOtaStatus(true); }, 12000);
+            } else {
+                var msg = (d && (d.error || d.msg)) ? (d.error || d.msg) : ('HTTP ' + xhr.status);
+                toast('升级失败：' + msg, 'err');
+                if (stText) stText.textContent = '升级失败（当前固件继续运行）';
+                setTimeout(function () { self.loadOtaStatus(true); }, 1500);
+            }
+        };
+        xhr.onerror = function () {
+            self._uploading = false;
+            toast('上传连接异常中断，设备端已自动中止写入并保留原固件；如设备正在重启请稍后刷新页面', 'err');
+            setTimeout(function () { self.loadOtaStatus(true); }, 5000);
+        };
+        xhr.ontimeout = function () {
+            self._uploading = false;
+            toast('上传超时', 'err');
+            self.loadOtaStatus(true);
+        };
+        xhr.send(f);
+    },
+    startOtaUrl: function () {
+        var self = this;
+        var uEl = el('ota-url-input');
+        var cEl = el('ota-url-channel');
+        var url = uEl ? uEl.value.replace(/^\s+|\s+$/g, '') : '';
+        var ch = cEl ? cEl.value : 'auto';
+        if (url.indexOf('http://') !== 0) { toast('请输入 http:// 开头的固件地址（不支持 https://）', 'err'); return; }
+        if (!window.confirm('确认从 ' + url + ' 拉取固件升级？成功后设备自动重启。')) return;
+        apiRequest('POST', '/api/ota/url', { url: url, channel: ch }).then(function () {
+            toast('URL 升级任务已启动', 'ok');
+            self.loadOtaStatus(false);
+        }).catch(function (err) {
+            toast('启动 URL 升级失败：' + err.message, 'err');
+        });
+    },
+    cancelOta: function () {
+        var self = this;
+        apiRequest('POST', '/api/ota/cancel', {}).then(function () {
+            toast('已发送取消请求（将在下一个数据块边界安全停止）', 'info');
+            self.loadOtaStatus(true);
+        }).catch(function (err) {
+            toast('取消请求失败：' + err.message, 'err');
+        });
+    },
     loadPage: function (bt, silent) {
         var self = this;
         if (bt === 'modemFlow') return this.loadModemFlow(silent);
@@ -769,6 +931,7 @@ var MCU = {
             var data = res.data || {};
             g_page_cache[bt] = data;
             fillFieldsInRoot(el('pane-' + bt), data, null);
+            if (bt === 'system' && !self._uploading) self.loadOtaStatus(true);
             g_loading_page[bt] = false;
             var now = new Date();
             if (el('last-refresh')) el('last-refresh').textContent = '最后刷新：' + pad2(now.getHours()) + ':' + pad2(now.getMinutes()) + ':' + pad2(now.getSeconds());
@@ -846,6 +1009,12 @@ var MCU = {
                     if (action === 'photo_take') setTimeout(function () { self.loadPhotoPreview(); }, 200);
                 });
             }, 250);
+            if (action === 'photo_take' && bt === 'cameraPhoto') {
+                /* 抓拍存 SD + HTTP 上传平台在后台异步执行，分多次延迟刷新页面直至上传完成（覆盖 4G 兜底约 26s 场景） */
+                [1500, 4000, 8000, 14000, 20000, 28000, 38000].forEach(function (ms) {
+                    setTimeout(function () { self.loadPage(bt, true); }, ms);
+                });
+            }
         }).catch(function (err) {
             g_busy_cmd = false;
             if (btn && btn.tagName === 'BUTTON') btn.disabled = false;
@@ -854,6 +1023,20 @@ var MCU = {
             } else {
                 toast(err.message || '操作失败', 'err');
             }
+        });
+    },
+    onRelayAct: function (ch, act) {
+        if (g_busy_cmd) { toast('操作正在执行中，请稍候…', 'info'); return; }
+        if (act === 3 && !window.confirm('确认对继电器 ' + ch + ' 执行断电重启（断电 15 秒复位）？')) return;
+        var body = { cmd: 'switch' };
+        body['sw' + ch + '_act'] = act;
+        var self = this;
+        apiRequest('POST', '/api/mcu/cmd', body).then(function (res) {
+            toast(res.msg || '继电器指令已发送');
+            setTimeout(function () { self.loadPage('switchStatus', true); }, 400);
+        }).catch(function (err) {
+            if (err.status === 401) UI.openLogin('请先登录后再操作继电器');
+            else toast(err.message, 'err');
         });
     },
     onSwitchToggle: function (key) {

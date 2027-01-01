@@ -20,7 +20,6 @@ extern "C" {
 #endif
 
 #define UDP_MULTICAST_RX_LEN        (800)
-#define UDP_MULTICAST_DATA          (0x8000)     /* 兼容保留宏 */
 #define UDP_MULTICAST_PORT          (12360)
 
 typedef struct

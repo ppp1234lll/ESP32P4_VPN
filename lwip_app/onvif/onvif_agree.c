@@ -7,6 +7,8 @@
 *        版本号   日期          作者     说明
 *        V1.0    2026-12-28   --       移植到 LWIP/onvif：去掉 mymalloc(SRAMIN,..) 改标准 malloc/free 并做空指针检查；
 *                                     UTC 时间改用 time(NULL)+gmtime_r 计算（修正参考跨日/跨月 hour<8 减 8 溢出错误）
+*        V1.1    2026-12-31   --       去掉 tasks/port 兼容类型：onvif_get_set_times 直接使用 bsp_rtc 的 RTC_Time，
+*                                     函数体直调 rtc_get_time
 *********************************************************************************************************
 */
 #include "main.h"
@@ -171,24 +173,18 @@ int onvif_time_str_create(char *buff)
 /*
 *********************************************************************************************************
 *    函 数 名: onvif_get_set_times
-*    功能说明: 读取本机 RTC 当前本地时间到 rtc_time_t
+*    功能说明: 读取本机 RTC 当前本地时间到 RTC_Time
 *    形    参: time_t-输出结构指针
 *    返 回 值: 无
 *********************************************************************************************************
 */
-void onvif_get_set_times(rtc_time_t *time_t)
+void onvif_get_set_times(RTC_Time *time)
 {
-    if (time_t == NULL) return;
-    RTC_Time rt;
-    memset(&rt, 0, sizeof(rt));
-    rtc_get_time(&rt);
-    time_t->year = (uint16_t)rt.year;
-    time_t->month = (uint8_t)rt.month;
-    time_t->data = (uint8_t)rt.day;
-    time_t->week = (uint8_t)rt.weekday;
-    time_t->hour = (uint8_t)rt.hour;
-    time_t->min = (uint8_t)rt.minute;
-    time_t->sec = (uint8_t)rt.second;
+    if (time == NULL)
+    {
+        return;
+    }
+    rtc_get_time(time);
 }
 
 /******************************************  (END OF FILE) **********************************************/

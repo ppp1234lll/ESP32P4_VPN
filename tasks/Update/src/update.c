@@ -1,9 +1,9 @@
 /*
 *********************************************************************************************************
-*    函 数 名: OTA 升级核心与有线/4G HTTP 传输层
+*    函 数 名: OTA 升级核心与有线/4G HTTP 传输调度
 *    功能说明: update.c（合并参考工程 update.c / update_lwip.c / update_gsm.c 并适配 ESP32-P4）
-*    形    参: V1.3
-*    返 回 值: 升级参数管理、Boot 升级状态 NVS 持久化、直写内部 OTA 分区钩子、后台升级任务
+*    形    参: V2.0
+*    返 回 值: 升级参数管理、NVS 升级结果持久化、流式直写 OTA 会话、统一后台升级任务（自清理、可重入）
 *    修改记录 :
 *        版本号   日期          作者     说明
 *        V1.0    2026-11-21   zb/zh    参考工程初始版本
@@ -13,130 +13,475 @@
 *        V1.4   2026-12-26   --       头文件引用统一：汇总头改引 main.h、功能开关引 config.h（删除重复的
 *                                     app_biz.h/appconfig.h）
 *        V1.5   2026-12-29   --       4G 通道改走 PPP+socket：ml353 处于 PPP 数据态时 UART 不可发 AT，
-*                                     跳过 CGACT 兜底激活直接由 ml353_mip_open 复用在线 PPP 建链
+*                                     跳过 CGACT 兜底激活直接由 ml353_tcp_open 复用在线 PPP 建链
+*        V1.6   2026-12-29   --       有线/4G HTTP 传输统一改为 esp_http_client，移除手写 BSD socket
+*                                     与 MIP socket 传输层，4G 通道通过 PPP 网卡绑定选路
+*        V1.7   2026-12-31   --       移除 tasks/port 兼容层：OTA 直写钩子由 ota_port_* 改名为 update_ota_*
+*                                     并统一在 update.h 声明（供 update_http.c 调用）
+*        V1.8   2026-12-31   --       删除无操作空函数 http_update_close_connect_by_lwip/gprs 及其调用
+*                                     （esp_http_client 每次请求独立管理连接，原函数体为空注释）
+*        V2.0   2027-01-01   --       修复 OTA 链路断点：原任务创建/回收函数无人调用导致模式设置后从不执行，
+*                                     且任务结束自挂起泄漏句柄无法二次升级；现改为统一后台 worker 自清理并
+*                                     由 update_start_* / update_set_update_mode 直接拉起；新增流式直写会话
+*                                     （供 Web 上传标准 Demo.bin）与 HTTP URL 拉取 Demo.bin；4G 通道对齐
+*                                     RNDIS 网卡绑定；修复同版本误下载、失败标记被立即清除问题
+*        V2.1    2027-01-01   --       修复 update_lwip_delete/update_gsm_delete 被 eth/gsm 周期回收循环误当取消入口
+                                     导致升级一启动就被反复置 s_cancel_req：改为空操作（worker 自删自清）；空闲时
+                                     ota 0 不再残留取消标志；取消日志去重防刷屏
 *********************************************************************************************************
 */
 #include "main.h"
-
-static portMUX_TYPE s_update_mux = portMUX_INITIALIZER_UNLOCKED;
 #include "update.h"
 #include "update_http.h"
+#include "bsp_wdt.h"
+#include "ml353.h"
+#include "ml353_rndis.h"
 #include "lwip/ip4_addr.h"
-#include "lwip/tcp.h"
+#include <limits.h>
 
-#define UPDATE_LWIP_TASK_PRIO       (9U)
-#define UPDATE_LWIP_TASK_STK        (8192U)
-#define UPDATE_GSM_TASK_PRIO        (9U)
-#define UPDATE_GSM_TASK_STK         (8192U)
+#define TAG_UPDATE              "update_ota"
+#define UPDATE_WORKER_STK       (8192U)     /* 内部 RAM 栈：Flash 擦写期间 cache 关闭，严禁放 PSRAM */
+#define UPDATE_WORKER_PRIO      (9U)
+#define UPDATE_OTA_PROGRESS_LOG_STEP (128U) /* CRC 模式每 128 块打印一次进度，避免 1700 块刷屏 */
+
+static portMUX_TYPE s_lock_init_mux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_ota_lock = NULL;     /* 保护 esp_ota 会话句柄、目标分区指针与启动互斥检查 */
+static portMUX_TYPE s_prog_mux = portMUX_INITIALIZER_UNLOCKED;
+static portMUX_TYPE s_task_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static update_param_t sg_updateparam_t =
 {
+    .mode = UPDATE_MODE_NULL,
     .ip = {DEFALUT_OTA_IP0, DEFALUT_OTA_IP1, DEFALUT_OTA_IP2, DEFALUT_OTA_IP3},
     .port = DEFALUT_OTA_PORT,
 };
 
-static TaskHandle_t s_update_lwip_task = NULL;
-static volatile uint8_t s_update_lwip_exit_req = 0;
-static TaskHandle_t s_update_gsm_task = NULL;
-static volatile uint8_t s_update_gsm_exit_req = 0;
+static update_progress_t s_progress = {0};
+static bool s_progress_inited = false;
 
-/* ---------------- OTA 直写内部 Flash 钩子（供 update_http.c 调用） ---------------- */
+/* ---------------- OTA 会话状态（均在 s_ota_lock 下访问，回调外只读标量） ---------------- */
 static esp_ota_handle_t s_ota_handle = 0;
 static const esp_partition_t *s_ota_part = NULL;
 static uint32_t s_ota_written = 0;
+static size_t s_ota_expected = 0;
+static bool s_stream_via_rndis = false;
+
+static TaskHandle_t s_worker_task = NULL;
+static char s_ota_url[256] = {0};
+static bool s_url_via_rndis = false;
+static volatile bool s_cancel_req = false;
+
+static void update_worker_task(void *pvParameters);
 
 /*
 *********************************************************************************************************
-*    函 数 名: ota_port_abort
-*    功能说明: 中止未完成的 OTA 写会话并释放句柄状态
+*    函 数 名: update_lock_get
+*    功能说明: 惰性创建 OTA 会话互斥锁（支持 shell 在 start_task 完成前提前调用）
 *********************************************************************************************************
 */
-void ota_port_abort(void)
+static SemaphoreHandle_t update_lock_get(void)
 {
-    if (s_ota_handle != 0) {
+    if (s_ota_lock != NULL) return s_ota_lock;
+    portENTER_CRITICAL(&s_lock_init_mux);
+    if (s_ota_lock == NULL) { s_ota_lock = xSemaphoreCreateMutex(); }
+    portEXIT_CRITICAL(&s_lock_init_mux);
+    return s_ota_lock;
+}
+
+static bool update_lock_take(void)
+{
+    SemaphoreHandle_t l = update_lock_get();
+    if (l == NULL) return false;
+    return (xSemaphoreTake(l, pdMS_TO_TICKS(30000)) == pdTRUE);
+}
+
+static void update_lock_give(void)
+{
+    if (s_ota_lock != NULL) xSemaphoreGive(s_ota_lock);
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: update_progress_set_locked
+*    功能说明: 更新进度快照字段（短临界区拷贝，GET /api/ota 读取不会被 Flash 擦写互斥锁阻塞）
+*********************************************************************************************************
+*/
+static void update_progress_fill(uint8_t state, uint8_t mode, bool via_rndis,
+                                 uint8_t err_code, const char *msg)
+{
+    portENTER_CRITICAL(&s_prog_mux);
+    if (!s_progress_inited) { memset(&s_progress, 0, sizeof(s_progress)); s_progress_inited = true; }
+    s_progress.state = state;
+    s_progress.mode = mode;
+    s_progress.channel_rndis = via_rndis ? 1U : 0U;
+    s_progress.error_code = err_code;
+    if (state != UPDATE_RUN_RUNNING) { s_progress.percent = (state == UPDATE_RUN_SUCCESS) ? 100U : s_progress.percent; }
+    if (msg != NULL)
+    {
+        size_t n = strlen(msg);
+        if (n >= sizeof(s_progress.message)) n = sizeof(s_progress.message) - 1;
+        memcpy(s_progress.message, msg, n);
+        s_progress.message[n] = '\0';
+    }
+    portEXIT_CRITICAL(&s_prog_mux);
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: update_ota_report_error
+*    功能说明: 记录 OTA 失败原因到实时进度快照（后续 update_ota_abort 不覆盖该具体原因）
+*    形    参: err_code UPDATE_ERR_*；msg 简短说明
+*********************************************************************************************************
+*/
+void update_ota_report_error(uint8_t err_code, const char *msg)
+{
+    update_progress_fill(UPDATE_RUN_FAILED, sg_updateparam_t.mode,
+                         s_stream_via_rndis, err_code, msg);
+}
+
+void update_get_progress(update_progress_t *out)
+{
+    if (out == NULL) return;
+    portENTER_CRITICAL(&s_prog_mux);
+    if (!s_progress_inited)
+    {
+        memset(&s_progress, 0, sizeof(s_progress));
+        s_progress.state = UPDATE_RUN_IDLE;
+        snprintf(s_progress.message, sizeof(s_progress.message), "idle");
+        s_progress_inited = true;
+    }
+    memcpy(out, &s_progress, sizeof(*out));
+    portEXIT_CRITICAL(&s_prog_mux);
+}
+
+void update_init(void)
+{
+    (void)update_lock_get();
+    update_progress_t snap;
+    update_get_progress(&snap);
+#ifdef CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE
+    /* 若开启应用回滚，固件已跑到本地 Web 启动成功视为基本自检通过，取消回滚标记 */
+    esp_err_t r = esp_ota_mark_app_valid_cancel_rollback();
+    if (r != ESP_OK) { ESP_LOGW(TAG_UPDATE, "mark_app_valid failed: %s", esp_err_to_name(r)); }
+#endif
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: update_ota_abort
+*    功能说明: 中止未完成的 OTA 写会话并释放句柄状态；不触碰当前运行分区的 otadata 启动项
+*********************************************************************************************************
+*/
+void update_ota_abort(void)
+{
+    if (!update_lock_take())
+    {
+        update_progress_fill(UPDATE_RUN_FAILED, sg_updateparam_t.mode, s_stream_via_rndis,
+                             UPDATE_ERR_INTERNAL, "ota lock timeout on abort");
+        return;
+    }
+    if (s_ota_handle != 0)
+    {
         (void)esp_ota_abort(s_ota_handle);
         s_ota_handle = 0;
     }
     s_ota_part = NULL;
     s_ota_written = 0;
+    s_ota_expected = 0;
+    if (sg_updateparam_t.mode == UPDATE_MODE_LOCAL) { sg_updateparam_t.mode = UPDATE_MODE_NULL; }
+    update_lock_give();
+
+    update_progress_t snap;
+    update_get_progress(&snap);
+    if (snap.state == UPDATE_RUN_RUNNING)
+    {
+        uint8_t code = update_ota_is_cancelled() ? UPDATE_ERR_CANCEL : UPDATE_ERR_INTERNAL;
+        update_progress_fill(UPDATE_RUN_FAILED, snap.mode, snap.channel_rndis != 0, code,
+                             code == UPDATE_ERR_CANCEL ? "cancelled" : "aborted");
+    }
 }
 
 /*
 *********************************************************************************************************
-*    函 数 名: ota_port_write_chunk
-*    功能说明: 按顺序将一块固件数据写入下一个 OTA 分区；首块自动开启 esp_ota_begin
-*    形    参: data 数据指针；section_index 当前块序号(0起)；section_len 每块有效字节数
-*    返 回 值: 0 成功，其它失败
+*    函 数 名: update_ota_begin_stream
+*    功能说明: 开启一个顺序流式 OTA 写会话，写入 esp_ota_get_next_update_partition(NULL)
+*    形    参: expected_size 预期字节数（0 表示未知，只擦写过程中需要的扇区）；mode UPDATE_MODE_*；via_rndis 通道
+*    返 回 值: ESP_OK 成功；ESP_ERR_INVALID_STATE 已有会话或后台任务运行中；ESP_ERR_INVALID_SIZE 超分区大小
 *********************************************************************************************************
 */
-int ota_port_write_chunk(const uint8_t *data, uint32_t section_index, uint32_t section_len)
+esp_err_t update_ota_begin_stream(size_t expected_size, uint8_t mode, bool via_rndis)
 {
-    if (data == NULL || section_len == 0) return -1;
+    if (!update_lock_take()) return ESP_ERR_TIMEOUT;
 
-    if (s_ota_part == NULL) {
-        if (section_index != 0) return -1; /* 非首块且会话未开启，状态不一致 */
-        s_ota_part = esp_ota_get_next_update_partition(NULL);
-        if (s_ota_part == NULL) return -1;
-        if (esp_ota_begin(s_ota_part, OTA_WITH_SEQUENTIAL_WRITES, &s_ota_handle) != ESP_OK) {
-            s_ota_part = NULL;
-            s_ota_handle = 0;
-            return -1;
-        }
+    if (s_ota_handle != 0)
+    {
+        update_lock_give();
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* 本地上传由 httpd 任务发起，必须确认没有后台 OTA worker 或残留模式在跑 */
+    if (mode == UPDATE_MODE_LOCAL &&
+        (s_worker_task != NULL || sg_updateparam_t.mode != UPDATE_MODE_NULL ||
+         upload_get_mode_function() != UPLOAD_MODE_NULL))
+    {
+        update_lock_give();
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (upload_get_mode_function() != UPLOAD_MODE_NULL)
+    {
+        update_lock_give();
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    if (part == NULL)
+    {
+        update_lock_give();
+        update_progress_fill(UPDATE_RUN_FAILED, mode, via_rndis, UPDATE_ERR_INTERNAL, "no OTA partition");
+        return ESP_ERR_NOT_FOUND;
+    }
+    if (expected_size > 0 && expected_size > part->size)
+    {
+        update_lock_give();
+        update_progress_fill(UPDATE_RUN_FAILED, mode, via_rndis, UPDATE_ERR_SIZE, "image exceeds OTA partition");
+        ESP_LOGE(TAG_UPDATE, "image %u > partition %s size %lu",
+                 (unsigned)expected_size, part->label, (unsigned long)part->size);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    esp_ota_handle_t h = 0;
+    size_t erase_size = (expected_size > 0) ? expected_size : OTA_SIZE_UNKNOWN;
+    esp_err_t er = esp_ota_begin(part, erase_size, &h);
+    if (er != ESP_OK)
+    {
+        update_lock_give();
+        ESP_LOGE(TAG_UPDATE, "esp_ota_begin(%s) failed: %s", part->label, esp_err_to_name(er));
+        update_progress_fill(UPDATE_RUN_FAILED, mode, via_rndis, UPDATE_ERR_WRITE, "esp_ota_begin failed");
+        return er;
+    }
+
+    s_ota_handle = h;
+    s_ota_part = part;
+    s_ota_written = 0;
+    s_ota_expected = expected_size;
+    s_stream_via_rndis = via_rndis;
+    sg_updateparam_t.mode = mode;
+    s_cancel_req = false;       /* 新流式会话复位取消标志（本地上传取消不经 worker 自清） */
+
+    portENTER_CRITICAL(&s_prog_mux);
+    s_progress.mode = mode;
+    s_progress.state = UPDATE_RUN_RUNNING;
+    s_progress.channel_rndis = via_rndis ? 1U : 0U;
+    s_progress.error_code = UPDATE_ERR_NONE;
+    s_progress.written_bytes = 0;
+    s_progress.total_bytes = (uint32_t)expected_size;
+    s_progress.percent = 0;
+    memcpy(s_progress.message, "writing", 7);
+    s_progress.message[7] = '\0';
+    portEXIT_CRITICAL(&s_prog_mux);
+
+    update_lock_give();
+    ESP_LOGI(TAG_UPDATE, "OTA begin -> target %s (addr 0x%06lx, size %u)",
+             part->label, (unsigned long)part->address, (unsigned)expected_size);
+    return ESP_OK;
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: update_ota_write_stream
+*    功能说明: 顺序写入固件数据；首字节强制校验 ESP 镜像魔数 0xE9，防止误传 ZIP/HEX/配置文件变砖
+*    形    参: data 数据指针；len 字节数
+*    返 回 值: ESP_OK 成功；其它失败并已安全中止会话（旧固件仍可正常启动）
+*********************************************************************************************************
+*/
+esp_err_t update_ota_write_stream(const uint8_t *data, size_t len)
+{
+    if (data == NULL || len == 0) return ESP_ERR_INVALID_ARG;
+
+    /* 取消请求先在块边界触发安全中止，避免加锁重入 */
+    if (update_ota_is_cancelled())
+    {
+        update_ota_report_error(UPDATE_ERR_CANCEL, "cancelled");
+        update_ota_abort();
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (!update_lock_take()) return ESP_ERR_TIMEOUT;
+    if (s_ota_handle == 0 || s_ota_part == NULL)
+    {
+        update_lock_give();
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (s_ota_written + (uint64_t)len > s_ota_part->size ||
+        (s_ota_expected > 0 && s_ota_written + (uint64_t)len > s_ota_expected))
+    {
+        update_lock_give();
+        update_ota_report_error(UPDATE_ERR_SIZE, "image exceeds partition/expected size");
+        update_ota_abort();
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    if (s_ota_written == 0 && data[0] != ESP_IMAGE_HEADER_MAGIC)
+    {
+        update_lock_give();
+        update_ota_report_error(UPDATE_ERR_FORMAT, "bad image magic (expect 0xE9 Demo.bin)");
+        ESP_LOGE(TAG_UPDATE, "first byte 0x%02x != 0xE9, reject non-app image", data[0]);
+        update_ota_abort();
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_err_t er = esp_ota_write(s_ota_handle, data, len);
+    if (er != ESP_OK)
+    {
+        update_lock_give();
+        update_ota_report_error(UPDATE_ERR_WRITE, "esp_ota_write failed");
+        update_ota_abort();
+        return er;
+    }
+
+    s_ota_written += (uint32_t)len;
+    uint32_t written = s_ota_written;
+    portENTER_CRITICAL(&s_prog_mux);
+    s_progress.written_bytes = written;
+    if (s_progress.total_bytes > 0)
+    {
+        uint32_t pct = (uint32_t)((uint64_t)written * 100ULL / s_progress.total_bytes);
+        s_progress.percent = (pct > 100U) ? 100U : (uint8_t)pct;
+    }
+    portEXIT_CRITICAL(&s_prog_mux);
+    update_lock_give();
+    return ESP_OK;
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: update_ota_end_stream
+*    功能说明: 结束写会话（esp_ota_end 内部校验镜像结构与 SHA256），可选切换启动分区并写 NVS 成功标记
+*    形    参: set_boot true=设置 otadata 从新分区启动；false=仅写入并校验镜像（不切启动项）
+*    返 回 值: ESP_OK 成功；失败时保持原启动分区不变
+*********************************************************************************************************
+*/
+esp_err_t update_ota_end_stream(bool set_boot)
+{
+    if (!update_lock_take()) return ESP_ERR_TIMEOUT;
+    if (s_ota_handle == 0 || s_ota_part == NULL)
+    {
+        update_lock_give();
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t er = esp_ota_end(s_ota_handle);
+    s_ota_handle = 0;
+    if (er != ESP_OK)
+    {
+        s_ota_part = NULL;
         s_ota_written = 0;
+        s_ota_expected = 0;
+        if (sg_updateparam_t.mode == UPDATE_MODE_LOCAL) { sg_updateparam_t.mode = UPDATE_MODE_NULL; }
+        update_lock_give();
+        update_ota_report_error(UPDATE_ERR_VERIFY, "esp_ota_end image verify failed");
+        return er;
     }
 
-    if (section_index * section_len != s_ota_written) {
-        ota_port_abort();
-        return -1;
-    }
-
-    if (esp_ota_write(s_ota_handle, data, section_len) != ESP_OK) {
-        ota_port_abort();
-        return -1;
-    }
-    s_ota_written += section_len;
-    return 0;
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: ota_port_finish_and_reboot
-*    功能说明: 结束 OTA 写会话、校验镜像、设置启动分区并保存成功标记后重启系统
-*********************************************************************************************************
-*/
-void ota_port_finish_and_reboot(uint16_t section_total, uint16_t section_len) __attribute__((noreturn));
-/*******************************************************************************************************
-*    函 数 名: ota_port_finish_and_reboot
-*    功能说明: ota_port_finish_and_reboot（业务接口实现）
-*    形    参: section_total、section_len
-*    返 回 值: void
-*******************************************************************************************************/
-void ota_port_finish_and_reboot(uint16_t section_total, uint16_t section_len)
-{
-    struct BOOT_UPDATE_PARAM p = {0};
-    esp_err_t end_ret = ESP_FAIL;
-
-    if (s_ota_handle != 0 && s_ota_part != NULL) {
-        end_ret = esp_ota_end(s_ota_handle);
-        s_ota_handle = 0;
-        if (end_ret == ESP_OK && esp_ota_set_boot_partition(s_ota_part) == ESP_OK) {
-            p.is_update = 0;
-            p.section_size = section_len;
-            p.section_count = section_total;
-            p.update_status = UPDATE_SUCCESS;
-            save_boot_ota_write_raw(&p);
-            vTaskDelay(pdMS_TO_TICKS(300));
-            esp_restart();
+    if (set_boot)
+    {
+        er = esp_ota_set_boot_partition(s_ota_part);
+        if (er != ESP_OK)
+        {
+            s_ota_part = NULL;
+            s_ota_written = 0;
+            s_ota_expected = 0;
+            if (sg_updateparam_t.mode == UPDATE_MODE_LOCAL) { sg_updateparam_t.mode = UPDATE_MODE_NULL; }
+            update_lock_give();
+            update_ota_report_error(UPDATE_ERR_VERIFY, "esp_ota_set_boot_partition failed");
+            return er;
         }
     }
 
-    /* 校验或设置启动分区失败：记录失败并重启回旧分区，绝不 return（函数声明为 noreturn） */
-    ota_port_abort();
+    uint32_t written_keep = s_ota_written;
+    s_ota_part = NULL;
+    s_ota_written = 0;
+    s_ota_expected = 0;
+    if (sg_updateparam_t.mode == UPDATE_MODE_LOCAL) { sg_updateparam_t.mode = UPDATE_MODE_NULL; }
+
+    struct BOOT_UPDATE_PARAM p = {0};
     p.is_update = 0;
     p.section_size = 0;
     p.section_count = 0;
-    p.update_status = UPDATE_FAILED;
+    p.update_status = UPDATE_SUCCESS;
     save_boot_ota_write_raw(&p);
+    update_lock_give();
+
+    portENTER_CRITICAL(&s_prog_mux);
+    s_progress.state = UPDATE_RUN_SUCCESS;
+    s_progress.error_code = UPDATE_ERR_NONE;
+    s_progress.written_bytes = written_keep;
+    if (s_progress.total_bytes == 0 || s_progress.total_bytes < written_keep)
+    {
+        s_progress.total_bytes = written_keep;
+    }
+    s_progress.percent = 100;
+    const char *m = set_boot ? "ota ok, rebooting" : "ota ok (boot unchanged)";
+    size_t ml = strlen(m);
+    memcpy(s_progress.message, m, ml + 1);
+    portEXIT_CRITICAL(&s_prog_mux);
+    return ESP_OK;
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: update_ota_write_chunk
+*    功能说明: 兼容旧 crc.bin 1024+2 分块写入接口；首块自动开启流式会话并核对顺序偏移
+*********************************************************************************************************
+*/
+int update_ota_write_chunk(const uint8_t *data, uint32_t section_index, uint32_t section_len)
+{
+    if (data == NULL || section_len == 0) return -1;
+
+    if (s_ota_handle == 0)
+    {
+        if (section_index != 0) return -1;
+        uint8_t m = sg_updateparam_t.mode;
+        if (m == UPDATE_MODE_NULL) m = UPDATE_MODE_LWIP;
+        if (update_ota_begin_stream(0, m, s_stream_via_rndis) != ESP_OK) return -1;
+    }
+
+    if (!update_lock_take()) return -1;
+    if ((uint64_t)section_index * section_len != s_ota_written)
+    {
+        update_lock_give();
+        update_ota_report_error(UPDATE_ERR_WRITE, "chunk offset mismatch");
+        update_ota_abort();
+        return -1;
+    }
+    update_lock_give();
+    return (update_ota_write_stream(data, (size_t)section_len) == ESP_OK) ? 0 : -1;
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: update_ota_finish_and_reboot
+*    功能说明: 结束 OTA 写会话、校验镜像、设置启动分区并保存成功标记后重启系统（失败也重启回旧分区）
+*********************************************************************************************************
+*/
+void update_ota_finish_and_reboot(uint16_t section_total, uint16_t section_len)
+{
+    if (update_ota_end_stream(true) == ESP_OK)
+    {
+        struct BOOT_UPDATE_PARAM p = {0};
+        p.is_update = 0;
+        p.section_size = section_len;
+        p.section_count = section_total;
+        p.update_status = UPDATE_SUCCESS;
+        save_boot_ota_write_raw(&p);
+        vTaskDelay(pdMS_TO_TICKS(500));
+        esp_restart();
+        for (;;) { vTaskDelay(1000); }
+    }
+
+    /* 校验或设置启动分区失败：记录失败并重启回旧分区，绝不切换 otadata */
+    update_ota_report_error(UPDATE_ERR_VERIFY, "esp_ota_end/set_boot failed");
+    http_update_failed();
     vTaskDelay(pdMS_TO_TICKS(500));
     esp_restart();
     for (;;) { vTaskDelay(1000); }
@@ -164,12 +509,6 @@ void update_status_detection(void)
     }
 }
 
-/*******************************************************************************************************
-*    函 数 名: update_set_update_addr
-*    功能说明: update_set_update_addr（业务接口实现）
-*    形    参: 无
-*    返 回 值: void
-*******************************************************************************************************/
 void update_set_update_addr(void)
 {
     struct update_addr *cfg = (struct update_addr *)app_get_http_ota_function();
@@ -178,23 +517,21 @@ void update_set_update_addr(void)
     sg_updateparam_t.port = cfg->port;
 }
 
-/*******************************************************************************************************
-*    函 数 名: update_set_update_mode
-*    功能说明: update_set_update_mode（业务接口实现）
-*    形    参: mode
-*    返 回 值: void
-*******************************************************************************************************/
 void update_set_update_mode(uint8_t mode)
 {
-    sg_updateparam_t.mode = mode;
+    if (mode == UPDATE_MODE_NULL)
+    {
+        /* 不直接清运行中模式导致并发再起任务，而是请求 worker 在块边界安全退出并自清 mode */
+        if (update_is_busy()) { update_request_cancel(); }
+        else { sg_updateparam_t.mode = UPDATE_MODE_NULL; s_cancel_req = false; }
+        return;
+    }
+    if (mode == UPDATE_MODE_LWIP || mode == UPDATE_MODE_GPRS)
+    {
+        (void)update_start_server_ota(mode);
+    }
 }
 
-/*******************************************************************************************************
-*    函 数 名: update_get_mode_function
-*    功能说明: update_get_mode_function（业务接口实现）
-*    形    参: 无
-*    返 回 值: uint8_t
-*******************************************************************************************************/
 uint8_t update_get_mode_function(void)
 {
     return sg_updateparam_t.mode;
@@ -205,759 +542,439 @@ void *update_get_infor_data_function(void)
     return &sg_updateparam_t;
 }
 
-/*******************************************************************************************************
-*    函 数 名: update_read_boot_param
-*    功能说明: update_read_boot_param（业务接口实现）
-*    形    参: boot_update_param
-*    返 回 值: void
-*******************************************************************************************************/
 void update_read_boot_param(struct BOOT_UPDATE_PARAM *boot_update_param)
 {
     if (boot_update_param == NULL) return;
     save_boot_ota_read_raw(boot_update_param);
 }
 
-/*******************************************************************************************************
-*    函 数 名: update_write_boot_param
-*    功能说明: update_write_boot_param（业务接口实现）
-*    形    参: boot_update_param
-*    返 回 值: void
-*******************************************************************************************************/
 void update_write_boot_param(struct BOOT_UPDATE_PARAM *boot_update_param)
 {
     if (boot_update_param == NULL) return;
     save_boot_ota_write_raw(boot_update_param);
 }
 
-
-/* ======================== 有线(LWIP) HTTP OTA 传输层(BSD socket) ======================== */
-
-static int s_lwip_ota_sock = -1;
-
-static void http_update_close_connect_by_lwip_internal(void);
-
-/* 通用 TCP 连接（非阻塞 connect + select 超时，避免内核 SYN 超时长时间卡死） */
-static int ota_bsd_tcp_connect(const char *host, uint16_t port, uint32_t timeout_ms)
+void update_request_cancel(void)
 {
-    struct addrinfo hints, *res = NULL;
-    char port_str[8];
-    int fd = -1;
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
-
-    if (getaddrinfo(host, port_str, &hints, &res) != 0 || res == NULL) return -1;
-
-    fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        freeaddrinfo(res);
-        return -1;
-    }
-
-    int flags = fcntl(fd, F_GETFL, 0);
-    (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-
-    int ret = connect(fd, res->ai_addr, res->ai_addrlen);
-    freeaddrinfo(res);
-    if (ret < 0 && errno != EINPROGRESS) {
-        close(fd);
-        return -1;
-    }
-
-    if (ret != 0) {
-        fd_set wfds;
-        struct timeval tv;
-        FD_ZERO(&wfds);
-        FD_SET(fd, &wfds);
-        tv.tv_sec = (time_t)(timeout_ms / 1000U);
-        tv.tv_usec = (suseconds_t)((timeout_ms % 1000U) * 1000U);
-        ret = select(fd + 1, NULL, &wfds, NULL, &tv);
-        if (ret <= 0 || !FD_ISSET(fd, &wfds)) {
-            close(fd);
-            return -1;
-        }
-        int so_err = 0;
-        socklen_t slen = sizeof(so_err);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
-            close(fd);
-            return -1;
-        }
-    }
-
-    (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-    struct timeval snd_tv = { .tv_sec = 5, .tv_usec = 0 };
-    struct timeval rcv_tv = { .tv_sec = 0, .tv_usec = 200000 };
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
-    int one = 1;
-    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    return fd;
+    if (!s_cancel_req) { ESP_LOGI(TAG_UPDATE, "OTA cancel requested"); }
+    s_cancel_req = true;
 }
 
-/*******************************************************************************************************
-*    函 数 名: ota_bsd_send_all
-*    功能说明: ota_bsd_send_all（业务接口实现）
-*    形    参: fd、data、len
-*    返 回 值: static int
-*******************************************************************************************************/
-static int ota_bsd_send_all(int fd, const uint8_t *data, uint32_t len)
+bool update_ota_is_cancelled(void)
 {
-    uint32_t off = 0;
-    while (off < len) {
-        int n = send(fd, data + off, (size_t)(len - off), 0);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) continue;
-            return -1;
-        }
-        off += (uint32_t)n;
-    }
-    return 0;
+    return (s_cancel_req != 0);
 }
 
-/*******************************************************************************************************
-*    函 数 名: http_update_connect_server_by_lwip_addr
-*    功能说明: http_update_connect_server_by_lwip_addr（业务接口实现）
-*    形    参: ip、port
-*    返 回 值: static int
-*******************************************************************************************************/
-static int http_update_connect_server_by_lwip_addr(ip_addr_t *ip, unsigned short port)
-{
-    update_param_t *updateparam = update_get_infor_data_function();
-    char host[24] = {0};
-    const char *s = ipaddr_ntoa(ip);
-
-    http_update_close_connect_by_lwip_internal();
-    if (s == NULL) return -1;
-    snprintf(host, sizeof(host), "%s", s);
-
-    for (uint8_t index = 0; index < 3; index++) {
-        int fd = ota_bsd_tcp_connect(host, port, 5000);
-        if (fd >= 0) {
-            s_lwip_ota_sock = fd;
-            updateparam->tcp_t.connect = 1;
-            updateparam->tcp_t.state = 2;
-            return 0;
-        }
-        vTaskDelay(pdMS_TO_TICKS(300));
-    }
-    return -1;
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_close_connect_by_lwip
-*    功能说明: http_update_close_connect_by_lwip（业务接口实现）
-*    形    参: 无
-*    返 回 值: void
-*******************************************************************************************************/
-void http_update_close_connect_by_lwip(void)
-{
-    http_update_close_connect_by_lwip_internal();
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_close_connect_by_lwip_internal
-*    功能说明: http_update_close_connect_by_lwip_internal（业务接口实现）
-*    形    参: 无
-*    返 回 值: static void
-*******************************************************************************************************/
-static void http_update_close_connect_by_lwip_internal(void)
-{
-    update_param_t *updateparam = update_get_infor_data_function();
-    if (s_lwip_ota_sock >= 0) {
-        close(s_lwip_ota_sock);
-        s_lwip_ota_sock = -1;
-    }
-    updateparam->tcp_t.connect = 0;
-    updateparam->tcp_t.state = 1;
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_recv_reponse_by_lwip
-*    功能说明: http_update_recv_reponse_by_lwip（业务接口实现）
-*    形    参: out_recv_size
-*    返 回 值: static int
-*******************************************************************************************************/
-static int http_update_recv_reponse_by_lwip(int *out_recv_size)
-{
-    uint8_t buf[1024];
-    int n;
-
-    if (out_recv_size != NULL) *out_recv_size = 0;
-    if (s_lwip_ota_sock < 0) return -1;
-
-    n = (int)recv(s_lwip_ota_sock, buf, sizeof(buf), 0);
-    if (n > 0) {
-        if (http_update_save_response(buf, n) != 0) return -2;
-        if (out_recv_size != NULL) *out_recv_size = n;
-        return 0;
-    }
-    if (n == 0) return -3; /* 对端关闭 */
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT || errno == EINTR) {
-        return 0; /* 超时无数据 */
-    }
-    return -3;
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_send_request_lwip
-*    功能说明: http_update_send_request_lwip（业务接口实现）
-*    形    参: buf、len
-*    返 回 值: static int
-*******************************************************************************************************/
-static int http_update_send_request_lwip(const char *buf, int len)
-{
-    if (s_lwip_ota_sock < 0 || buf == NULL || len <= 0) return -1;
-    return ota_bsd_send_all(s_lwip_ota_sock, (const uint8_t *)buf, (uint32_t)len);
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_get_info_txt_by_lwip
-*    功能说明: http_update_get_info_txt_by_lwip（业务接口实现）
-*    形    参: server_ipaddr、server_port
-*    返 回 值: int
-*******************************************************************************************************/
-int http_update_get_info_txt_by_lwip(ip_addr_t *server_ipaddr, uint16_t server_port)
-{
-    char send_buf[256] = {0};
-    int ret = 0;
-    const char *host = ipaddr_ntoa(server_ipaddr);
-
-    ret = http_update_connect_server_by_lwip_addr(server_ipaddr, server_port);
-    if (ret) return -1;
-    led_control_function(LD_LAN, LD_FLICKER);
-
-    int len = http_update_build_info_txt_request(send_buf, sizeof(send_buf), host, server_port);
-    ret = (len > 0) ? http_update_send_request_lwip(send_buf, len) : -1;
-    if (ret != 0) {
-        http_update_close_connect_by_lwip();
-        return -2;
-    }
-    ret = http_update_finish_get_info_txt(http_update_recv_reponse_by_lwip,
-                                          http_update_close_connect_by_lwip);
-    led_control_function(LD_LAN, LD_OFF);
-    return ret;
-}
-
-/*******************************************************************************************************
-*    函 数 名: resolve_host_to_ipaddr
-*    功能说明: resolve_host_to_ipaddr（业务接口实现）
-*    形    参: host、out_addr
-*    返 回 值: static int
-*******************************************************************************************************/
-static int resolve_host_to_ipaddr(const char *host, ip_addr_t *out_addr)
-{
-    struct addrinfo hints, *res = NULL;
-    if (host == NULL || out_addr == NULL) return -1;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, NULL, &hints, &res) != 0 || res == NULL) return -1;
-    struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
-    ip_addr_set_ip4_u32(out_addr, sin->sin_addr.s_addr);
-    freeaddrinfo(res);
-    return 0;
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_get_crc_bin_file_size_by_lwip
-*    功能说明: http_update_get_crc_bin_file_size_by_lwip（业务接口实现）
-*    形    参: 无
-*    返 回 值: int
-*******************************************************************************************************/
-int http_update_get_crc_bin_file_size_by_lwip(void)
-{
-    char send_buf[256] = {0};
-    int ret = 0;
-    ip_addr_t server_addr;
-    memset(&server_addr, 0, sizeof(server_addr));
-
-    if (resolve_host_to_ipaddr(sg_http_update_param.http_host, &server_addr) != 0) return -1;
-    memcpy(&sg_http_update_param.http_server_addr, &server_addr, sizeof(ip_addr_t));
-
-    ret = http_update_connect_server_by_lwip_addr(&sg_http_update_param.http_server_addr,
-                                                  sg_http_update_param.http_port);
-    if (ret) return -3;
-    led_control_function(LD_LAN, LD_FLICKER);
-
-    int len = http_update_build_head_request(send_buf, sizeof(send_buf),
-                                             sg_http_update_param.http_host,
-                                             sg_http_update_param.http_port);
-    ret = (len > 0) ? http_update_send_request_lwip(send_buf, len) : -1;
-    if (ret != 0) {
-        http_update_close_connect_by_lwip();
-        return -4;
-    }
-
-    ret = http_update_finish_get_crc_bin_size(http_update_recv_reponse_by_lwip,
-                                              http_update_close_connect_by_lwip);
-    led_control_function(LD_LAN, LD_OFF);
-    return ret;
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_get_crc_bin_file_data_by_lwip
-*    功能说明: http_update_get_crc_bin_file_data_by_lwip（业务接口实现）
-*    形    参: 无
-*    返 回 值: int
-*******************************************************************************************************/
-int http_update_get_crc_bin_file_data_by_lwip(void)
-{
-    int ret = 0;
-    unsigned int crc_check_err_times = 0, connect_times = 0;
-    char send_buf[256] = {0};
-    const char *host = sg_http_update_param.http_host;
-    uint16_t port = sg_http_update_param.http_port;
-
-    sg_http_update_param.section_current = 0;
-
-RECONNECT:
-    ret = http_update_connect_server_by_lwip_addr(&sg_http_update_param.http_server_addr, port);
-    if (ret) {
-        connect_times++;
-        if (connect_times > 10) return -1;
-        vTaskDelay(pdMS_TO_TICKS(500));
-        goto RECONNECT;
-    }
-    connect_times = 0;
-    led_control_function(LD_LAN, LD_FLICKER);
-
-    while (sg_http_update_param.section_current < sg_http_update_param.section_total)
-    {
-        int len = http_update_build_range_request(send_buf, sizeof(send_buf), host, port);
-        ret = (len > 0) ? http_update_send_request_lwip(send_buf, len) : -1;
-        if (ret != 0) {
-            http_update_close_connect_by_lwip();
-            goto RECONNECT;
-        }
-
-        ret = http_update_recv_parse_one_chunk(http_update_recv_reponse_by_lwip,
-                                               http_update_close_connect_by_lwip);
-        if (ret == -1) {
-            goto RECONNECT;
-        } else if (ret == -2) {
-            return -3;
-        } else if (ret == 1) {
-            crc_check_err_times++;
-            if (crc_check_err_times > 10) return -3;
-            continue;
-        }
-        crc_check_err_times = 0;
-    }
-
-    http_update_close_connect_by_lwip();
-    led_control_function(LD_LAN, LD_OFF);
-    return 0;
-}
-
-/*******************************************************************************************************
-*    函 数 名: update_lwip_task
-*    功能说明: update_lwip_task（业务接口实现）
-*    形    参: pvParameters
-*    返 回 值: static void
-*******************************************************************************************************/
-static void update_lwip_task(void *pvParameters)
-{
-    ip_addr_t server_ipaddr;
-    uint16_t server_port;
-    int ret = 0;
-    struct update_addr *param = app_get_http_ota_function();
-
-    (void)pvParameters;
-    update_set_update_addr();
-    param = app_get_http_ota_function();
-    server_port = (uint16_t)param->port;
-    server_ipaddr.u_addr.ip4.addr = PP_HTONL(LWIP_MAKEU32(param->ip[0], param->ip[1], param->ip[2], param->ip[3]));
-    server_ipaddr.type = IPADDR_TYPE_V4;
-
-    sg_http_update_param.section_len = (UPDATE_CHUNK_SIZE - 2);
-    sg_http_update_param.http_response_recv_size = 0;
-
-    ret = http_update_get_info_txt_by_lwip(&server_ipaddr, server_port);
-    if ((ret < 0) || (ret == 2)) goto UPDATE_END;
-
-    ret = http_update_get_crc_bin_file_size_by_lwip();
-    if (ret < 0) goto UPDATE_END;
-
-    ret = http_update_get_crc_bin_file_data_by_lwip();
-    if (ret < 0) goto UPDATE_END;
-
-    http_update_success_reboot();
-
-UPDATE_END:
-    http_update_close_connect_by_lwip();
-    if (ret < 0) {
-        http_update_failed();
-        app_report_reply_parameters_function(CONFIGURE_UPDATE_SYSTEM, 0x00);
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        http_update_clear_param();
-    }
-    update_set_update_mode(UPDATE_MODE_NULL);
-    s_update_lwip_exit_req = 1;
-    for (;;) {
-        vTaskSuspend(NULL);
-    }
-}
-
-/*******************************************************************************************************
-*    函 数 名: update_lwip_task_create
-*    功能说明: update_lwip_task_create（业务接口实现）
-*    形    参: 无
-*    返 回 值: void
-*******************************************************************************************************/
-void update_lwip_task_create(void)
-{
-    if (update_get_mode_function() != UPDATE_MODE_LWIP) return;
-    if (s_update_lwip_exit_req) return;
-    if (s_update_lwip_task != NULL) return;
-
-    if (xTaskCreate(update_lwip_task, "ota_lwip", UPDATE_LWIP_TASK_STK, NULL,
-                    UPDATE_LWIP_TASK_PRIO, &s_update_lwip_task) != pdPASS) {
-        s_update_lwip_task = NULL;
-        http_update_failed();
-        update_set_update_mode(UPDATE_MODE_NULL);
-    }
-}
-
-/*******************************************************************************************************
-*    函 数 名: update_lwip_delete
-*    功能说明: update_lwip_delete（业务接口实现）
-*    形    参: 无
-*    返 回 值: void
-*******************************************************************************************************/
-void update_lwip_delete(void)
+bool update_is_busy(void)
 {
     TaskHandle_t h;
-    if (s_update_lwip_exit_req == 0) return;
-    portENTER_CRITICAL(&s_update_mux);
-    h = s_update_lwip_task;
-    s_update_lwip_task = NULL;
-    s_update_lwip_exit_req = 0;
-    portEXIT_CRITICAL(&s_update_mux);
-    if (h != NULL) vTaskDelete(h);
+    portENTER_CRITICAL(&s_task_mux);
+    h = s_worker_task;
+    portEXIT_CRITICAL(&s_task_mux);
+    return (h != NULL || s_ota_handle != 0 || sg_updateparam_t.mode != UPDATE_MODE_NULL);
 }
 
-/*******************************************************************************************************
-*    函 数 名: update_lwip_is_running
-*    功能说明: update_lwip_is_running（业务接口实现）
+/* ======================== 后台统一 worker（自清理、不泄漏句柄） ======================== */
+
+/*
+*********************************************************************************************************
+*    函 数 名: update_wait_4g_ready
+*    功能说明: 确保 4G RNDIS 网卡已拨号并获取 IP（供 4G 通道 HTTP OTA 使用）
 *    形    参: 无
-*    返 回 值: uint8_t
-*******************************************************************************************************/
-uint8_t update_lwip_is_running(void)
+*    返 回 值: ESP_OK 已就绪，其它失败
+*********************************************************************************************************
+*/
+static esp_err_t update_wait_4g_ready(void)
 {
-    return (s_update_lwip_task != NULL && !s_update_lwip_exit_req) ? 1U : 0U;
+    if (ml353_rndis_is_up()) return ESP_OK;
+    return ml353_rndis_connect(15000);
 }
 
-/* ======================== 无线(GPRS / ML353 PPP+Socket) HTTP OTA 传输层 ======================== */
-
-static int http_update_connect_server_by_gprs(const char *host, unsigned short port, unsigned int retry_delay_ms)
-{
-    update_param_t *updateparam = update_get_infor_data_function();
-
-    (void)ml353_mip_close(ML353_MIP_OTA);
-    updateparam->gprs_t.connect = 0;
-
-    /* PPP 数据态 UART 被 PPP 帧占用，AT 类兜底激活会被拒绝：直接复用在线 PPP 建链 */
-    if (!ml353_ppp_is_data_mode() && ml353_pdp_is_ready() == false && ml353_pdp_activate(15000) != ESP_OK) {
-        return -1;
-    }
-
-    for (unsigned char index = 0; index < 3; index++) {
-        if (ml353_mip_open(ML353_MIP_OTA, host, port, 15000) == ESP_OK) {
-            updateparam->gprs_t.connect = 1;
-            return 0;
-        }
-        vTaskDelay(pdMS_TO_TICKS(retry_delay_ms > 0 ? retry_delay_ms : 50));
-    }
-    updateparam->gprs_t.connect = 0;
-    return -1;
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_close_connect_by_gprs
-*    功能说明: http_update_close_connect_by_gprs（业务接口实现）
-*    形    参: 无
-*    返 回 值: void
-*******************************************************************************************************/
-void http_update_close_connect_by_gprs(void)
-{
-    update_param_t *updateparam = update_get_infor_data_function();
-    (void)ml353_mip_close(ML353_MIP_OTA);
-    updateparam->gprs_t.connect = 0;
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_recv_reponse_by_gprs
-*    功能说明: http_update_recv_reponse_by_gprs（业务接口实现）
-*    形    参: out_recv_size
-*    返 回 值: static int
-*******************************************************************************************************/
-static int http_update_recv_reponse_by_gprs(int *out_recv_size)
-{
-    uint8_t buf[1024];
-    int n;
-
-    if (out_recv_size != NULL) *out_recv_size = 0;
-    n = ml353_sock_read(ML353_MIP_OTA, buf, sizeof(buf), 200);
-    if (n < 0) return -3;
-    if (n == 0) {
-        if (ml353_sock_is_disconnected(ML353_MIP_OTA)) return -3;
-        return 0;
-    }
-    if (http_update_save_response(buf, n) != 0) return -2;
-    if (out_recv_size != NULL) *out_recv_size = n;
-    return 0;
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_send_request_gprs
-*    功能说明: http_update_send_request_gprs（业务接口实现）
-*    形    参: buf、len
-*    返 回 值: static int
-*******************************************************************************************************/
-static int http_update_send_request_gprs(const char *buf, int len)
-{
-    if (buf == NULL || len <= 0) return -1;
-    return (ml353_mip_send(ML353_MIP_OTA, (const uint8_t *)buf, (size_t)len) == ESP_OK) ? 0 : -1;
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_get_info_txt_by_gprs
-*    功能说明: http_update_get_info_txt_by_gprs（业务接口实现）
-*    形    参: server_ipaddr、server_port
-*    返 回 值: int
-*******************************************************************************************************/
-int http_update_get_info_txt_by_gprs(ip_addr_t *server_ipaddr, uint16_t server_port)
-{
-    char send_buf[256] = {0};
-    int ret = 0;
-    const char *host = ipaddr_ntoa(server_ipaddr);
-
-    if (host == NULL) return -1;
-    ret = http_update_connect_server_by_gprs(host, server_port, 1000);
-    if (ret) return -1;
-    led_control_function(LD_GPRS, LD_FLICKER);
-
-    int len = http_update_build_info_txt_request(send_buf, sizeof(send_buf), host, server_port);
-    ret = (len > 0) ? http_update_send_request_gprs(send_buf, len) : -1;
-    if (ret != 0) {
-        http_update_close_connect_by_gprs();
-        return -2;
-    }
-    ret = http_update_finish_get_info_txt(http_update_recv_reponse_by_gprs,
-                                          http_update_close_connect_by_gprs);
-    led_control_function(LD_GPRS, LD_OFF);
-    return ret;
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_get_crc_bin_file_size_by_gprs
-*    功能说明: http_update_get_crc_bin_file_size_by_gprs（业务接口实现）
-*    形    参: 无
-*    返 回 值: int
-*******************************************************************************************************/
-int http_update_get_crc_bin_file_size_by_gprs(void)
-{
-    char send_buf[256] = {0};
-    int ret = 0;
-
-    ret = http_update_connect_server_by_gprs(sg_http_update_param.http_host,
-                                             sg_http_update_param.http_port, 200);
-    if (ret) return -1;
-    led_control_function(LD_GPRS, LD_FLICKER);
-
-    int len = http_update_build_head_request(send_buf, sizeof(send_buf),
-                                             sg_http_update_param.http_host,
-                                             sg_http_update_param.http_port);
-    ret = (len > 0) ? http_update_send_request_gprs(send_buf, len) : -1;
-    if (ret != 0) {
-        http_update_close_connect_by_gprs();
-        return -4;
-    }
-    ret = http_update_finish_get_crc_bin_size(http_update_recv_reponse_by_gprs,
-                                              http_update_close_connect_by_gprs);
-    led_control_function(LD_GPRS, LD_OFF);
-    return ret;
-}
-
-/*******************************************************************************************************
-*    函 数 名: gsm_ota_wait_cereg
-*    功能说明: gsm_ota_wait_cereg（业务接口实现）
-*    形    参: max_wait_ms
-*    返 回 值: static int
-*******************************************************************************************************/
-static int gsm_ota_wait_cereg(uint32_t max_wait_ms)
-{
-    uint32_t waited = 0;
-    int stat = 0;
-    while (waited <= max_wait_ms) {
-        if (ml353_get_registration(&stat) == ESP_OK && (stat == 1 || stat == 5)) return 0;
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        waited += 1000;
-    }
-    return -1;
-}
-
-/*******************************************************************************************************
-*    函 数 名: http_update_get_crc_bin_file_data_by_gprs
-*    功能说明: http_update_get_crc_bin_file_data_by_gprs（业务接口实现）
-*    形    参: 无
-*    返 回 值: int
-*******************************************************************************************************/
-int http_update_get_crc_bin_file_data_by_gprs(void)
-{
-    int ret = 0;
-    unsigned int crc_check_err_times = 0, connect_times = 0;
-    char send_buf[256] = {0};
-    const char *host = sg_http_update_param.http_host;
-    uint16_t port = sg_http_update_param.http_port;
-
-    sg_http_update_param.section_current = 0;
-
-RECONNECT:
-    ret = http_update_connect_server_by_gprs(host, port, 200);
-    if (ret) {
-        connect_times++;
-        if (connect_times > 10) return -1;
-        if (gsm_ota_wait_cereg(20000) != 0) return -1;
-        goto RECONNECT;
-    }
-    connect_times = 0;
-    led_control_function(LD_GPRS, LD_FLICKER);
-
-    while (sg_http_update_param.section_current < sg_http_update_param.section_total)
-    {
-        int len = http_update_build_range_request(send_buf, sizeof(send_buf), host, port);
-        ret = (len > 0) ? http_update_send_request_gprs(send_buf, len) : -1;
-        if (ret != 0) {
-            http_update_close_connect_by_gprs();
-            goto RECONNECT;
-        }
-
-        ret = http_update_recv_parse_one_chunk(http_update_recv_reponse_by_gprs,
-                                               http_update_close_connect_by_gprs);
-        if (ret == -1) {
-            goto RECONNECT;
-        } else if (ret == -2) {
-            return -2;
-        } else if (ret == 1) {
-            crc_check_err_times++;
-            if (crc_check_err_times > 10) return -3;
-            continue;
-        }
-        crc_check_err_times = 0;
-    }
-
-    http_update_close_connect_by_gprs();
-    led_control_function(LD_GPRS, LD_OFF);
-    return 0;
-}
-
-/*******************************************************************************************************
-*    函 数 名: update_gsm_task
-*    功能说明: update_gsm_task（业务接口实现）
-*    形    参: pvParameters
-*    返 回 值: static void
-*******************************************************************************************************/
-static void update_gsm_task(void *pvParameters)
+/*
+*********************************************************************************************************
+*    函 数 名: update_run_server_crc_flow
+*    功能说明: 执行传统服务器 OTA（GET /<HARD_NO_STR>/info.txt -> HEAD crc.bin -> Range 分块下载）
+*    形    参: via_rndis false=有线 eth，true=4G RNDIS
+*    返 回 值: 不返回的情况为成功重启；返回值表示流程已结束（成功无需重启或失败，由调用方统一收尾）
+*********************************************************************************************************
+*/
+static void update_run_server_crc_flow(bool via_rndis)
 {
     struct update_addr *param;
-    int ret = 0;
     ip_addr_t server_ipaddr;
     uint16_t server_port;
+    int ret = -1;
+    bool session_open = false;
 
-    (void)pvParameters;
     update_set_update_addr();
-
-    if (ml353_get_registration(&ret) != ESP_OK || (ret != 1 && ret != 5)) {
-        ret = -1;
-        goto UPDATE_END;
+    param = (struct update_addr *)app_get_http_ota_function();
+    if (param == NULL || param->port == 0 || param->port > 65535U)
+    {
+        update_ota_report_error(UPDATE_ERR_URL, "invalid OTA server IP/port");
+        return;
     }
-    (void)ml353_mip_close(ML353_MIP_OTA);
-    led_control_function(LD_GPRS, LD_OFF);
 
-    param = app_get_http_ota_function();
+    led_control_function(via_rndis ? LD_GPRS : LD_LAN, LD_FLICKER);
+
+    if (via_rndis)
+    {
+        if (update_wait_4g_ready() != ESP_OK)
+        {
+            update_ota_report_error(UPDATE_ERR_NET, "4G RNDIS connect failed");
+            goto FLOW_END;
+        }
+    }
+    else if (eth_get_network_cable_status() == 0)
+    {
+        update_ota_report_error(UPDATE_ERR_NET, "ETH cable disconnected");
+        goto FLOW_END;
+    }
+
     server_port = (uint16_t)param->port;
     server_ipaddr.u_addr.ip4.addr = PP_HTONL(LWIP_MAKEU32(param->ip[0], param->ip[1], param->ip[2], param->ip[3]));
     server_ipaddr.type = IPADDR_TYPE_V4;
 
-    sg_http_update_param.section_len = (UPDATE_CHUNK_SIZE - 2);
-    sg_http_update_param.http_response_recv_size = 0;
+    ret = http_update_get_info_txt(via_rndis, &server_ipaddr, server_port);
+    if (ret == 0)
+    {
+        /* 服务器版本与本地一致：正常结束，不下载也不报升级失败 */
+        ESP_LOGI(TAG_UPDATE, "OTA server version matches local (%s), skip", SOFT_NO_STR);
+        http_update_clear_param();
+        update_progress_fill(UPDATE_RUN_SUCCESS, sg_updateparam_t.mode, via_rndis,
+                             UPDATE_ERR_NONE, "version already latest (no update)");
+        goto FLOW_DONE_NO_FAIL;
+    }
+    if (ret != 1)
+    {
+        /* 具体原因已由 http_update_get_info_txt 写入进度快照 */
+        goto FLOW_END;
+    }
 
-    ret = http_update_get_info_txt_by_gprs(&server_ipaddr, server_port);
-    if ((ret < 0) || (ret == 2)) goto UPDATE_END;
+    if (http_update_get_crc_bin_file_size(via_rndis) < 0) { goto FLOW_END; }
 
-    ret = http_update_get_crc_bin_file_size_by_gprs();
-    if (ret < 0) goto UPDATE_END;
+    ESP_LOGI(TAG_UPDATE, "CRC OTA start: %u blocks x %u B, url http://%s:%u%s",
+             (unsigned)sg_http_update_param.section_total, (unsigned)sg_http_update_param.section_len,
+             sg_http_update_param.http_host, (unsigned)sg_http_update_param.http_port,
+             sg_http_update_param.http_url);
 
-    ret = http_update_get_crc_bin_file_data_by_gprs();
-    if (ret < 0) goto UPDATE_END;
+    if (update_ota_begin_stream(0, sg_updateparam_t.mode, via_rndis) != ESP_OK)
+    {
+        goto FLOW_END;  /* begin_stream 已写入具体失败原因 */
+    }
+    session_open = true;
+    sg_http_update_param.section_current = 0;
 
-    http_update_success_reboot();
+    uint32_t crc_err = 0, net_err = 0;
+    while (sg_http_update_param.section_current < sg_http_update_param.section_total)
+    {
+        if (update_ota_is_cancelled())
+        {
+            update_ota_report_error(UPDATE_ERR_CANCEL, "cancelled");
+            goto FLOW_END;
+        }
+        wdt_feed();
 
-UPDATE_END:
-    http_update_close_connect_by_gprs();
-    if (ret < 0) {
+        /* 单块下载：ret==0 时内部已 section_current++；重试不会回到第 0 块 */
+        ret = http_update_get_crc_bin_file_data(via_rndis);
+        if (ret == 0)
+        {
+            crc_err = 0;
+            net_err = 0;
+            uint32_t cur = sg_http_update_param.section_current;
+            if ((cur % UPDATE_OTA_PROGRESS_LOG_STEP) == 0U || cur == sg_http_update_param.section_total)
+            {
+                ESP_LOGI(TAG_UPDATE, "CRC OTA progress: %lu/%u blocks",
+                         (unsigned long)cur, (unsigned)sg_http_update_param.section_total);
+            }
+            continue;
+        }
+        if (ret == 1)
+        {
+            crc_err++;
+            ESP_LOGW(TAG_UPDATE, "CRC mismatch at block %u (retry %lu/10)",
+                     (unsigned)sg_http_update_param.section_current, (unsigned long)crc_err);
+            if (crc_err > 10U) { update_ota_report_error(UPDATE_ERR_CRC, "CRC retry > 10"); goto FLOW_END; }
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        if (ret == -1)
+        {
+            net_err++;
+            ESP_LOGW(TAG_UPDATE, "block HTTP retry at %u (%lu/10)",
+                     (unsigned)sg_http_update_param.section_current, (unsigned long)net_err);
+            if (net_err > 10U) { update_ota_report_error(UPDATE_ERR_NET, "block HTTP retry > 10"); goto FLOW_END; }
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        /* ret == -2 致命错误（非 206 或 Flash 写入失败，原因已写入进度快照） */
+        goto FLOW_END;
+    }
+
+    (void)session_open;
+    update_progress_fill(UPDATE_RUN_RUNNING, sg_updateparam_t.mode, via_rndis,
+                         UPDATE_ERR_NONE, "verifying image");
+    led_control_function(via_rndis ? LD_GPRS : LD_LAN, LD_OFF);
+    http_update_success_reboot();  /* noreturn：成功后延时重启；若失败内部写 NVS 并重启回原分区 */
+
+FLOW_END:
+    led_control_function(via_rndis ? LD_GPRS : LD_LAN, LD_OFF);
+    if (update_ota_is_cancelled())
+    {
+        update_ota_abort();
+        http_update_clear_param();
+        update_progress_fill(UPDATE_RUN_FAILED, sg_updateparam_t.mode, via_rndis,
+                             UPDATE_ERR_CANCEL, "cancelled");
+        return;
+    }
+    http_update_failed();   /* 内部 update_ota_abort 不会覆盖已写入的具体失败原因 */
+    app_report_reply_parameters_function(CONFIGURE_UPDATE_SYSTEM, 0x00);
+    return;
+
+FLOW_DONE_NO_FAIL:
+    led_control_function(via_rndis ? LD_GPRS : LD_LAN, LD_OFF);
+    (void)session_open;
+    return;
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: update_run_url_flow
+*    功能说明: 执行 HTTP URL 直接拉取标准 Demo.bin（流式整包下载，不需要 Range/CRC 分包服务器）
+*********************************************************************************************************
+*/
+static void update_run_url_flow(void)
+{
+    char url_copy[sizeof(s_ota_url)];
+    bool via_rndis = s_url_via_rndis;
+
+    memcpy(url_copy, s_ota_url, sizeof(url_copy));
+    url_copy[sizeof(url_copy) - 1] = '\0';
+
+    if (via_rndis)
+    {
+        led_control_function(LD_GPRS, LD_FLICKER);
+        if (update_wait_4g_ready() != ESP_OK)
+        {
+            led_control_function(LD_GPRS, LD_OFF);
+            update_ota_report_error(UPDATE_ERR_NET, "4G RNDIS connect failed");
+            return;
+        }
+    }
+    else
+    {
+        led_control_function(LD_LAN, LD_FLICKER);
+    }
+
+    int r = http_update_url_bin_download(url_copy, via_rndis);
+    led_control_function(via_rndis ? LD_GPRS : LD_LAN, LD_OFF);
+
+    if (r == 0)
+    {
+        ESP_LOGI(TAG_UPDATE, "URL OTA success, rebooting in 1.5s...");
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        esp_restart();
+        for (;;) { vTaskDelay(1000); }
+        return;
+    }
+
+    /* 失败收尾：不写多余的平台误报当用户主动取消 */
+    update_ota_abort();
+    if (update_ota_is_cancelled())
+    {
+        http_update_clear_param();
+        update_progress_fill(UPDATE_RUN_FAILED, UPDATE_MODE_URL, via_rndis,
+                             UPDATE_ERR_CANCEL, "cancelled");
+    }
+    else
+    {
+        update_progress_t snap;
+        update_get_progress(&snap);
+        if (snap.state != UPDATE_RUN_FAILED)
+        {
+            update_ota_report_error(UPDATE_ERR_INTERNAL, "URL OTA failed");
+        }
         http_update_failed();
         app_report_reply_parameters_function(CONFIGURE_UPDATE_SYSTEM, 0x00);
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        http_update_clear_param();
-    }
-    update_set_update_mode(UPDATE_MODE_NULL);
-    s_update_gsm_exit_req = 1;
-    for (;;) {
-        vTaskSuspend(NULL);
     }
 }
 
-/*******************************************************************************************************
-*    函 数 名: update_gsm_task_create
-*    功能说明: update_gsm_task_create（业务接口实现）
-*    形    参: 无
-*    返 回 值: void
-*******************************************************************************************************/
+/*
+*********************************************************************************************************
+*    函 数 名: update_worker_task
+*    功能说明: 统一 OTA 后台任务体；结束时自清 mode 与任务句柄并 vTaskDelete(NULL)，保证可无限次再次升级
+*********************************************************************************************************
+*/
+static void update_worker_task(void *pvParameters)
+{
+    uint8_t mode = (uint8_t)(uintptr_t)pvParameters;
+
+    if (mode == UPDATE_MODE_LWIP) { update_run_server_crc_flow(false); }
+    else if (mode == UPDATE_MODE_GPRS) { update_run_server_crc_flow(true); }
+    else if (mode == UPDATE_MODE_URL) { update_run_url_flow(); }
+
+    /* 统一退出清理：先拿会话锁防止与新发起请求交错 */
+    (void)update_lock_take();
+    portENTER_CRITICAL(&s_task_mux);
+    s_worker_task = NULL;
+    portEXIT_CRITICAL(&s_task_mux);
+    sg_updateparam_t.mode = UPDATE_MODE_NULL;
+    s_cancel_req = false;
+    update_lock_give();
+
+    vTaskDelete(NULL);
+    for (;;) { vTaskDelay(pdMS_TO_TICKS(1000)); }
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: update_start_worker
+*    功能说明: 互斥创建 OTA 后台任务（s_ota_lock 内检查并占用 mode，杜绝多入口并发双启动）
+*********************************************************************************************************
+*/
+static esp_err_t update_start_worker(uint8_t mode, const char *url, bool via_rndis)
+{
+    update_init();
+    if (!update_lock_take()) return ESP_ERR_TIMEOUT;
+
+    if (s_worker_task != NULL || s_ota_handle != 0 ||
+        sg_updateparam_t.mode != UPDATE_MODE_NULL ||
+        upload_get_mode_function() != UPLOAD_MODE_NULL)
+    {
+        update_lock_give();
+        ESP_LOGW(TAG_UPDATE, "OTA start rejected: busy (mode=%u, upload=%u)",
+                 (unsigned)sg_updateparam_t.mode, (unsigned)upload_get_mode_function());
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    s_url_via_rndis = via_rndis;
+    s_stream_via_rndis = via_rndis;
+    s_cancel_req = false;
+    s_ota_url[0] = '\0';
+    if (url != NULL)
+    {
+        size_t n = strlen(url);
+        if (n >= sizeof(s_ota_url))
+        {
+            update_lock_give();
+            return ESP_ERR_INVALID_ARG;
+        }
+        memcpy(s_ota_url, url, n + 1);
+    }
+
+    sg_updateparam_t.mode = mode;
+
+    portENTER_CRITICAL(&s_prog_mux);
+    memset(&s_progress, 0, sizeof(s_progress));
+    s_progress_inited = true;
+    s_progress.mode = mode;
+    s_progress.state = UPDATE_RUN_RUNNING;
+    s_progress.channel_rndis = via_rndis ? 1U : 0U;
+    s_progress.error_code = UPDATE_ERR_NONE;
+    memcpy(s_progress.message, "starting", 8);
+    s_progress.message[8] = '\0';
+    portEXIT_CRITICAL(&s_prog_mux);
+
+    TaskHandle_t h = NULL;
+    BaseType_t ok = xTaskCreate(update_worker_task, "ota_worker", UPDATE_WORKER_STK,
+                                (void *)(uintptr_t)mode, UPDATE_WORKER_PRIO, &h);
+    if (ok != pdPASS)
+    {
+        sg_updateparam_t.mode = UPDATE_MODE_NULL;
+        update_lock_give();
+        update_ota_report_error(UPDATE_ERR_INTERNAL, "create ota task failed");
+        return ESP_ERR_NO_MEM;
+    }
+
+    portENTER_CRITICAL(&s_task_mux);
+    s_worker_task = h;
+    portEXIT_CRITICAL(&s_task_mux);
+    update_lock_give();
+
+    ESP_LOGI(TAG_UPDATE, "OTA worker started, mode=%u via_rndis=%d", (unsigned)mode, via_rndis ? 1 : 0);
+    return ESP_OK;
+}
+
+esp_err_t update_start_server_ota(uint8_t mode)
+{
+    if (mode != UPDATE_MODE_LWIP && mode != UPDATE_MODE_GPRS) return ESP_ERR_INVALID_ARG;
+    if (mode == UPDATE_MODE_GPRS)
+    {
+        if (gsm_get_network_connect_status_function() == 0 && !ml353_rndis_is_up())
+        {
+            ESP_LOGW(TAG_UPDATE, "GPRS OTA rejected: 4G network not connected");
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+    else if (eth_get_network_cable_status() == 0)
+    {
+        ESP_LOGW(TAG_UPDATE, "LWIP OTA rejected: ETH cable disconnected");
+        return ESP_ERR_INVALID_STATE;
+    }
+    return update_start_worker(mode, NULL, mode == UPDATE_MODE_GPRS);
+}
+
+esp_err_t update_start_url_ota(const char *url, bool via_rndis)
+{
+    if (url == NULL || strncmp(url, "http://", 7) != 0)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    size_t n = strlen(url);
+    if (n < 10 || n >= 240) { return ESP_ERR_INVALID_ARG; }
+
+    if (via_rndis)
+    {
+        if (gsm_get_network_connect_status_function() == 0 && !ml353_rndis_is_up())
+        {
+            ESP_LOGW(TAG_UPDATE, "4G URL OTA rejected: 4G not connected");
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+    else if (eth_get_network_cable_status() == 0)
+    {
+        ESP_LOGW(TAG_UPDATE, "ETH URL OTA rejected: cable disconnected");
+        return ESP_ERR_INVALID_STATE;
+    }
+    return update_start_worker(UPDATE_MODE_URL, url, via_rndis);
+}
+
+/* ======================== 兼容原任务控制接口（统一映射到 worker） ======================== */
+
+void update_lwip_task_create(void)
+{
+    if (sg_updateparam_t.mode == UPDATE_MODE_LWIP && s_worker_task == NULL)
+    {
+        (void)update_start_server_ota(UPDATE_MODE_LWIP);
+    }
+}
+
+void update_lwip_delete(void)
+{
+    /* eth.c 周期调用仅用于回收已退出任务：worker 退出前已自清 s_worker_task 并 vTaskDelete(NULL)，
+       此处必须为空操作，严禁取消正在运行的升级任务 */
+}
+
+uint8_t update_lwip_is_running(void)
+{
+    return (s_worker_task != NULL && sg_updateparam_t.mode == UPDATE_MODE_LWIP) ? 1U : 0U;
+}
+
 void update_gsm_task_create(void)
 {
-    if (update_get_mode_function() != UPDATE_MODE_GPRS) return;
-    if (s_update_gsm_exit_req) return;
-    if (s_update_gsm_task != NULL) return;
-
-    if (xTaskCreate(update_gsm_task, "ota_gprs", UPDATE_GSM_TASK_STK, NULL,
-                    UPDATE_GSM_TASK_PRIO, &s_update_gsm_task) != pdPASS) {
-        s_update_gsm_task = NULL;
-        http_update_failed();
-        update_set_update_mode(UPDATE_MODE_NULL);
+    if (sg_updateparam_t.mode == UPDATE_MODE_GPRS && s_worker_task == NULL)
+    {
+        (void)update_start_server_ota(UPDATE_MODE_GPRS);
     }
 }
 
-/*******************************************************************************************************
-*    函 数 名: update_gsm_delete
-*    功能说明: update_gsm_delete（业务接口实现）
-*    形    参: 无
-*    返 回 值: void
-*******************************************************************************************************/
 void update_gsm_delete(void)
 {
-    TaskHandle_t h;
-    if (s_update_gsm_exit_req == 0) return;
-    portENTER_CRITICAL(&s_update_mux);
-    h = s_update_gsm_task;
-    s_update_gsm_task = NULL;
-    s_update_gsm_exit_req = 0;
-    portEXIT_CRITICAL(&s_update_mux);
-    if (h != NULL) vTaskDelete(h);
+    /* 同 update_lwip_delete：gsm.c 周期调用做回收，网络异常由 HTTP 超时与取消标志处理 */
 }
 
-/*******************************************************************************************************
-*    函 数 名: update_gsm_is_running
-*    功能说明: update_gsm_is_running（业务接口实现）
-*    形    参: 无
-*    返 回 值: uint8_t
-*******************************************************************************************************/
 uint8_t update_gsm_is_running(void)
 {
-    return (s_update_gsm_task != NULL && !s_update_gsm_exit_req) ? 1U : 0U;
+    return (s_worker_task != NULL && sg_updateparam_t.mode == UPDATE_MODE_GPRS) ? 1U : 0U;
 }
 
-/******************************************  (END OF FILE) **********************************************/
+/******************************************  (END OF FILE)  **********************************************/

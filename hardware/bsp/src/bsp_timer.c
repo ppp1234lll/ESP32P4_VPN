@@ -10,11 +10,14 @@
 *********************************************************************************************************
 */
 #include "bsp_timer.h"
+#include "esp_log.h"
 #include "driver/gptimer.h"
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
+
+static const char *TAG = "bsp_timer";
 
 #define TIMER_RESOLUTION_HZ    (1000000)   // 定时器分辨率 1MHz，1 计数 = 1us
 #define TIMER_TEST_PERIOD_MS   (1000)      // 测试周期 ms
@@ -171,7 +174,7 @@ static void timer_test_task(void *arg)
         count = bsp_TimerGetCount();
         if (count != last_count)
         {
-            printf("TIMER: %u\r\n", (unsigned int)count);
+            ESP_LOGI(TAG, "TIMER: %u", (unsigned int)count);
             last_count = count;
         }
         vTaskDelay(pdMS_TO_TICKS(10));

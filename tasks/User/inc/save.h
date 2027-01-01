@@ -8,6 +8,7 @@
 *        版本号   日期          作者     说明
 *        V1.0    2026-12-01   zb/zh    新增 4G 隧道默认参数与存储/读取接口声明
 *        V1.1    2026-12-26   --       参数存储接口声明（改由 nvs_cfg NVS 分区持久化）
+*        V1.2    2027-01-01   --       新增 4G SIM 首选卡槽 NVS 读写接口（-1=自动，0=SIM1 外置插卡，1=SIM2 贴片卡）
 *    Copyright (C), 2026-2026, 蜂鸟 www.flybee.com
 *********************************************************************************************************
 */
@@ -112,11 +113,6 @@
 #define DEFALUT_TUNNEL_HOST           ("47.95.22.96")        // 隧道服务器
 #define DEFALUT_TUNNEL_PORT           (7100)                 // 隧道端口(7000 已被 frps 占用)
 #define DEFALUT_TUNNEL_TOKEN          ("9f3c7a1e5b2d")       // 鉴权令牌
-#define DEFALUT_TUNNEL_CAM_IP0        (127)                  // (废弃占位) 原隧道页摄像机 IP
-#define DEFALUT_TUNNEL_CAM_IP1        (0)
-#define DEFALUT_TUNNEL_CAM_IP2        (0)
-#define DEFALUT_TUNNEL_CAM_IP3        (1)
-#define DEFALUT_TUNNEL_CAM_PORT       (80)                   // (废弃占位) 原转发目标端口
 
 /* 函数声明 */
 void save_init_function(void);
@@ -186,6 +182,10 @@ void save_read_default_rs485_param_function(rs485_config_t *param);
 int8_t save_stroage_tunnel_param_function(tunnel_param_t *param);
 int8_t save_read_tunnel_param_function(tunnel_param_t *param);
 void save_read_default_tunnel_param_function(tunnel_param_t *param);
+
+// 4G SIM 首选卡槽（-1=自动：SIM1 优先回退 SIM2，0=SIM1 外置插卡，1=SIM2 贴片卡）
+void save_read_sim_pref_function(int8_t *pref);
+int8_t save_write_sim_pref_function(int8_t pref);
 
 /* OTA Boot 升级状态持久化（NVS blob，供 update.c 读写） */
 struct BOOT_UPDATE_PARAM;

@@ -31,7 +31,7 @@ uint8_t     tcp_client_get_status(void);
 /* 本地有线 IP 字符串 */
 const char *tcp_client_get_local_ip_str(void);
 
-/* 兼容原有业务接口（签名保持不变，供 send.c/com.c/shell.c/local_web.c 调用） */
+/* 平台 TCP 客户端接口（供 send.c/com.c/shell.c/local_web.c 调用） */
 void        tcp_set_send_buff(uint8_t *data, uint16_t len);
 uint8_t     eth_get_tcp_status(void);
 const char *eth_get_local_ip_str(void);

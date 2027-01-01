@@ -111,10 +111,10 @@ void dtu_task_function(void)
         int n = rs485_read(rx_buf + rx_len, (uint32_t)(sizeof(rx_buf) - rx_len), 10);
         if (n > 0) {
             rx_len = (uint16_t)(rx_len + (uint16_t)n);
-            last_rx_tick = HAL_GetTick();
+            last_rx_tick = (uint32_t)(esp_timer_get_time() / 1000);
         }
         if (rx_len > 0U) {
-            uint32_t now = HAL_GetTick();
+            uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
             if (rx_len >= sizeof(rx_buf) || (now - last_rx_tick) >= DTU_RX_FRAME_GAP_MS) {
 #if (configUSE_RS485_TRANSPARENT == 1)
                 dtu_get_receive_data(rx_buf, rx_len);

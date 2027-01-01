@@ -12,6 +12,10 @@
 *        V1.3    2026-12-26   --       configUSE_* 宏统一加 #ifndef 保护
 *        V1.4    2026-12-26   --       合并原 tasks/inc/appconfig.h
 *                                     业务功能开关与协议通信参数，消除重复配置头文件
+*        V1.5    2026-12-31   --       新增 configUSE_PHOTO_UPLOAD 宏（默认 1），控制抓拍照片是否上传平台
+*        V1.6    2026-12-31   --       configUSE_PHOTO_UPLOAD 默认值改为 0（默认关闭图片上传，仅拍照存 SD 卡）
+*        V1.7    2026-12-31   --       新增 configUSE_CTRL_BOARD 宏（默认 1），控制板串口通信与参数上报
+*        V1.8    2026-12-31   --       新增 configUSE_CAM_TUNNEL 宏（默认 1），控制 4G 隧道任务（raw 透传+压缩）是否创建
 *********************************************************************************************************
 */
 #ifndef _CONFIG_H_
@@ -37,6 +41,9 @@
 #ifndef configUSE_UVC
 #define configUSE_UVC                   1 // USB 摄像头
 #endif
+#ifndef configUSE_PHOTO_UPLOAD
+#define configUSE_PHOTO_UPLOAD          0 // 图片上传开关：0=关闭（仅拍照存 SD 卡不上传）；1=开启（存 SD 并上传平台）
+#endif
 #ifndef configUSE_GPS
 #define configUSE_GPS                   1 // 北斗 GPS
 #endif
@@ -54,7 +61,10 @@
 #define configUSE_EXT_GPS               1 // 外接北斗定位（GPS/经纬度上报）
 #endif
 #ifndef configUSE_ECM_COMM
-#define configUSE_ECM_COMM              0 // 4G USB ECM 网卡通道：0=AT/MIP Socket(本工程)，1=ECM
+#define configUSE_ECM_COMM              0 // 旧单片机 USB ECM(gsm_ecm) 编译开关，保持 0；本工程 4G 数据面走 ml353_rndis USB RNDIS
+#endif
+#ifndef configUSE_CAM_TUNNEL
+#define configUSE_CAM_TUNNEL            1 // 4G 局域网隧道（raw 四层透传 + DATA_Z 上行压缩，摄像机 Web 转发）：1=创建隧道任务，0=不创建
 #endif
 #ifndef configUSE_ECM_TEST
 #define configUSE_ECM_TEST              0 // ECM 配置/拨号验证模式（configUSE_ECM_COMM=1 时有效）
@@ -92,6 +102,9 @@
 #ifndef configUSE_EXT_FAN
 #define configUSE_EXT_FAN               0 // 外接风扇
 #endif
+#ifndef configUSE_CTRL_BOARD
+#define configUSE_CTRL_BOARD            1 // 控制板串口通信（UART2，0x0F0F/F0F0 帧，0xE1 轮询参数并上报）
+#endif
 
 /* RS485 与 SD 卡共用 VDD_IO_5：sdcard_init() 负责开启该电源域，启用 RS485 时必须保留 SD 卡初始化 */
 #if (configUSE_RS485 == 1) && (configUSE_SDCARD == 0)
@@ -125,15 +138,6 @@
 #endif
 #ifndef WIRELESS_PRIORITY_CONNECTION
 #define WIRELESS_PRIORITY_CONNECTION
-#endif
-
-/* 存储地址占位宏（P4 实际使用 NVS 分区 nvs_cfg 持久化，宏仅为兼容旧接口签名） */
-#ifndef DEVICE_FLASH_STORE
-#define DEVICE_FLASH_STORE              0x1000
-#define DEVICE_ID_ADDR                  (DEVICE_FLASH_STORE)
-#define DEVICE_MAC_ADDR                 (DEVICE_FLASH_STORE + 16)
-#define DEVICE_ELECTRICITY_ADDR         (DEVICE_FLASH_STORE + 32)
-#define DEVICE_TUNNEL_TOKEN_ADDR        (DEVICE_FLASH_STORE + 64)
 #endif
 
 /* lwIP 复位类型（对应参考 lwip_comm.h） */

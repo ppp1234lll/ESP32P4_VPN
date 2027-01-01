@@ -15,6 +15,8 @@
 *                                      udp_multicast/rtsp_client），eth.c 只保留任务调度
 *        V1.6    2026-12-28   --       local_web.h 随 local_web.c 迁入 LWIP/web_server，汇总位置归入 LWIP 段
 *        V1.7    2026-12-28   --       新增 gsm_flow.h（4G 模块全流程追踪，供 Web 界面展示）
+*        V1.8    2026-12-31   --       新增 camera_photo.h（USB 摄像头抓拍存 SD 卡并上传平台模块接口）
+*        V1.9    2026-12-31   --       新增 ctrl_board.h（控制板串口通信协议模块接口）
 *********************************************************************************************************
 */
 #ifndef _MAIN_H_
@@ -153,8 +155,6 @@
 *                                   业务任务与协议头文件
 *********************************************************************************************************
 */
-#include "biz_sys.h"
-#include "lfs_compat.h"
 #include "app.h"
 #include "start.h"
 #include "dtu.h"
@@ -165,19 +165,18 @@
 #include "gsm.h"
 #include "gsm_flow.h"
 #include "com.h"
+#include "ctrl_board.h"
 #include "error.h"
 #include "log.h"
 #include "update.h"
 #include "update_http.h"
 #include "upload.h"
 #include "upload_http.h"
-#include "mycJSON.h"
 #include "crc.h"
-#include "md5.h"
 #include "convert.h"
 #include "alarm.h"
 #include "cam_tunnel.h"
-#include "biz_compat.h"
+#include "camera_photo.h"
 
 /*
 *********************************************************************************************************

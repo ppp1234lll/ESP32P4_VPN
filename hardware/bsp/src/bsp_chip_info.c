@@ -11,6 +11,7 @@
 *                                      时调用，兼容 ESP-IDF v6.0 且未启用 PSRAM 的工程配置
 *********************************************************************************************************
 */
+#include "esp_log.h"
 #include "bsp_chip_info.h"
 #include <stdio.h>
 #include <stdint.h>
@@ -22,6 +23,8 @@
 #include "esp_app_desc.h"
 #include "esp_mac.h"
 #include "esp_system.h"
+
+static const char *TAG = "bsp_chip_info";
 
 /*
 *********************************************************************************************************
@@ -107,44 +110,42 @@ void bsp_print_chip_info(void)
     esp_chip_info(&chip_info);
     features = chip_info.features;
 
-    printf("\r\n==================== 芯片信息 ====================\r\n");
-    printf("芯片型号 : %s\r\n", chip_model_name(chip_info.model));
-    printf("芯片版本 : v%u.%u\r\n", (unsigned)(chip_info.revision / 100), (unsigned)(chip_info.revision % 100));
-    printf("CPU 核心 : %u 核\r\n", (unsigned)chip_info.cores);
+    ESP_LOGI(TAG, "\r\n==================== 芯片信息 ====================");
+    ESP_LOGI(TAG, "芯片型号 : %s", chip_model_name(chip_info.model));
+    ESP_LOGI(TAG, "芯片版本 : v%u.%u", (unsigned)(chip_info.revision / 100), (unsigned)(chip_info.revision % 100));
+    ESP_LOGI(TAG, "CPU 核心 : %u 核", (unsigned)chip_info.cores);
 
     /* 主频优先读取时钟树实际值，失败时退回 sdkconfig 配置值 */
     if (esp_clk_tree_src_get_freq_hz(SOC_MOD_CLK_CPU, ESP_CLK_TREE_SRC_FREQ_PRECISION_CACHED, &cpu_freq_hz) == ESP_OK)
     {
-        printf("CPU 主频 : %u MHz\r\n", (unsigned)(cpu_freq_hz / 1000000));
+        ESP_LOGI(TAG, "CPU 主频 : %u MHz", (unsigned)(cpu_freq_hz / 1000000));
     }
     else
     {
-        printf("CPU 主频 : %d MHz\r\n", CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+        ESP_LOGI(TAG, "CPU 主频 : %d MHz", CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
     }
 
-    printf("芯片特性 : ");
-    if (features == 0)
+    char features_str[128] = "无";
+
+    if (features != 0)
     {
-        printf("无");
+        features_str[0] = '\0';
+        if (features & CHIP_FEATURE_EMB_FLASH)  strcat(features_str, "内嵌 Flash ");
+        if (features & CHIP_FEATURE_EMB_PSRAM)  strcat(features_str, "内嵌 PSRAM ");
+        if (features & CHIP_FEATURE_WIFI_BGN)   strcat(features_str, "2.4GHz Wi-Fi ");
+        if (features & CHIP_FEATURE_BT)         strcat(features_str, "蓝牙经典 ");
+        if (features & CHIP_FEATURE_BLE)        strcat(features_str, "蓝牙 BLE ");
+        if (features & CHIP_FEATURE_IEEE802154) strcat(features_str, "IEEE 802.15.4 ");
     }
-    else
-    {
-        if (features & CHIP_FEATURE_EMB_FLASH)  printf("内嵌 Flash ");
-        if (features & CHIP_FEATURE_EMB_PSRAM)  printf("内嵌 PSRAM ");
-        if (features & CHIP_FEATURE_WIFI_BGN)   printf("2.4GHz Wi-Fi ");
-        if (features & CHIP_FEATURE_BT)         printf("蓝牙经典 ");
-        if (features & CHIP_FEATURE_BLE)        printf("蓝牙 BLE ");
-        if (features & CHIP_FEATURE_IEEE802154) printf("IEEE 802.15.4 ");
-    }
-    printf("\r\n");
+    ESP_LOGI(TAG, "芯片特性 : %s", features_str);
 
     if (esp_flash_get_size(NULL, &flash_size) == ESP_OK)
     {
-        printf("Flash 容量 : %u MB\r\n", (unsigned)(flash_size / (1024 * 1024)));
+        ESP_LOGI(TAG, "Flash 容量 : %u MB", (unsigned)(flash_size / (1024 * 1024)));
     }
     else
     {
-        printf("Flash 容量 : 读取失败\r\n");
+        ESP_LOGI(TAG, "Flash 容量 : 读取失败");
     }
 
 #if CONFIG_SPIRAM
@@ -154,27 +155,27 @@ void bsp_print_chip_info(void)
 #endif
     if (psram_size > 0)
     {
-        printf("PSRAM 容量 : %u MB\r\n", (unsigned)(psram_size / (1024 * 1024)));
+        ESP_LOGI(TAG, "PSRAM 容量 : %u MB", (unsigned)(psram_size / (1024 * 1024)));
     }
     else
     {
-        printf("PSRAM 容量 : 未检测到\r\n");
+        ESP_LOGI(TAG, "PSRAM 容量 : 未检测到");
     }
 
     if (esp_efuse_mac_get_default(mac) == ESP_OK)
     {
-        printf("芯片 MAC : %02X:%02X:%02X:%02X:%02X:%02X\r\n",
+        ESP_LOGI(TAG, "芯片 MAC : %02X:%02X:%02X:%02X:%02X:%02X",
                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
 
     app_desc = esp_app_get_description();
-    printf("==================== 固件配置 ====================\r\n");
-    printf("IDF 版本 : %s\r\n", esp_get_idf_version());
-    printf("工程名称 : %s\r\n", app_desc->project_name);
-    printf("固件版本 : %s\r\n", app_desc->version);
-    printf("编译时间 : %s %s\r\n", app_desc->date, app_desc->time);
-    printf("复位原因 : %s\r\n", reset_reason_name(esp_reset_reason()));
-    printf("空闲内存 : %u KB\r\n", (unsigned)(esp_get_free_heap_size() / 1024));
-    printf("==================================================\r\n\r\n");
+    ESP_LOGI(TAG, "==================== 固件配置 ====================");
+    ESP_LOGI(TAG, "IDF 版本 : %s", esp_get_idf_version());
+    ESP_LOGI(TAG, "工程名称 : %s", app_desc->project_name);
+    ESP_LOGI(TAG, "固件版本 : %s", app_desc->version);
+    ESP_LOGI(TAG, "编译时间 : %s %s", app_desc->date, app_desc->time);
+    ESP_LOGI(TAG, "复位原因 : %s", reset_reason_name(esp_reset_reason()));
+    ESP_LOGI(TAG, "空闲内存 : %u KB", (unsigned)(esp_get_free_heap_size() / 1024));
+    ESP_LOGI(TAG, "==================================================\r\n");
 }
 /******************************************  (END OF FILE) **********************************************/

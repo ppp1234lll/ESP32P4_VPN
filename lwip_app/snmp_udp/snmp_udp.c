@@ -16,10 +16,13 @@
 *                                     修复 uint32_t 与 %u 格式不匹配（-Werror=format）
 *********************************************************************************************************
 */
+#include "esp_log.h"
 #include "snmp_udp.h"
 #include "main.h"
 #include "lwip/sockets.h"
 #include "lwip_state.h"
+
+static const char *TAG = "snmp_udp";
 
 #define SNMP_DEBUG           0
 
@@ -76,7 +79,7 @@ static void snmp_thread(void *arg)
         if(s_snmp_udp_status == LWIP_UDP_INIT_CONNECT) // UDP连接初始化
         {
             s_snmp_udp_status = LWIP_UDP_CONNECT;
-            if(SNMP_DEBUG)  printf("snmp successed...\n");
+            if(SNMP_DEBUG)  ESP_LOGI(TAG, "snmp successed...");
         }
         else if(s_snmp_udp_status == LWIP_UDP_CONNECT) // 连接成功
         {    
@@ -96,7 +99,7 @@ static void snmp_thread(void *arg)
                             if(app_get_camera_param_function(sg_snmp_status_t.snmp_ipbuf, &sg_snmp_status_t.snmp_ipc_brand, app_get_snmp_dev_type_function()) < 0)
                             {
                                 sg_snmp_status_t.status = SNMP_END;
-                                if(SNMP_DEBUG) printf("get camera ip failed\n");
+                                if(SNMP_DEBUG) ESP_LOGI(TAG, "get camera ip failed");
                             }
                             else {
                                 sg_snmp_status_t.status = SNMP_LINK;
@@ -121,7 +124,7 @@ static void snmp_thread(void *arg)
                     if(snmp_link_function(sg_snmp_status_t.snmp_ipbuf,SNMP_PORT) < 0)
                     {
                         sg_snmp_status_t.status = SNMP_END;
-                        if(SNMP_DEBUG) printf("snmp link failed\n");
+                        if(SNMP_DEBUG) ESP_LOGI(TAG, "snmp link failed");
                     }
                     else {
                         sg_snmp_status_t.status = SNMP_SEND;
@@ -184,20 +187,20 @@ static void snmp_thread(void *arg)
                         timeout.tv_usec = 200000;
                         setsockopt(snmp_sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
                     }
-                    recv_times = HAL_GetTick();
+                    recv_times = (uint32_t)(esp_timer_get_time() / 1000);
                     recv_start_times = recv_times;
                     sg_snmp_status_t.status = SNMP_RECV;
                 break;
                 case SNMP_RECV: // 4、接收SNMP响应（空闲500ms结束，最大等待5秒）
-                    while ((HAL_GetTick() - recv_times) <= 500U &&
-                           (HAL_GetTick() - recv_start_times) <= 5000U)
+                    while (((uint32_t)(esp_timer_get_time() / 1000) - recv_times) <= 500U &&
+                           ((uint32_t)(esp_timer_get_time() / 1000) - recv_start_times) <= 5000U)
                     {
                         int recv_ret = snmp_recv_function(0);
                         if (recv_ret > 0)
                         {
-                            recv_times = HAL_GetTick(); // 收到数据则刷新计时
+                            recv_times = (uint32_t)(esp_timer_get_time() / 1000); // 收到数据则刷新计时
                         }
-                        FeedFwdgt();
+                        wdt_feed();
                         if (snmp_sock < 0) break;
                     }
                     sg_snmp_status_t.status = SNMP_END;
@@ -237,7 +240,7 @@ static void snmp_thread(void *arg)
                 vTaskSuspend(NULL);
             }
         }
-        FeedFwdgt();    
+        wdt_feed();    
         vTaskDelay(pdMS_TO_TICKS(50));              // 延时10ms        
     }
 }
@@ -266,7 +269,7 @@ unsigned char snmp_task_init(void)
                         (TaskHandle_t * )&snmp_task_handle);
     if (res != pdPASS)
     {
-        printf("snmp_thread: xTaskCreate failed\n");
+        ESP_LOGI(TAG, "snmp_thread: xTaskCreate failed");
         snmp_task_handle = NULL;
         s_snmp_udp_status = LWIP_UDP_NO_CONNECT;
     }
@@ -288,7 +291,7 @@ uint8_t snmp_start_request(void)
     sg_snmp_status_t.status = SNMP_START;       /* 状态机入口必须为 SNMP_START，否则落 default 直接结束 */
     s_snmp_udp_status = LWIP_UDP_INIT_CONNECT;
     snmp_task_init();
-    if(SNMP_DEBUG)  printf("snmp_start...\n");
+    if(SNMP_DEBUG)  ESP_LOGI(TAG, "snmp_start...");
     return 1;
 }
 
@@ -415,7 +418,7 @@ int snmp_link_function(char *ip,int port)
     snmp_sock = socket(AF_INET, SOCK_DGRAM, 0); // SOCK_DGRAM:提供面向连接的稳定传输，即UDP协议 
     if (snmp_sock < 0)
     {
-        if(SNMP_DEBUG) printf("Socket error\n");
+        if(SNMP_DEBUG) ESP_LOGI(TAG, "Socket error");
         close(snmp_sock);
         return -1;  // 失败
     }            
@@ -428,7 +431,7 @@ int snmp_link_function(char *ip,int port)
         ret = bind(snmp_sock, (struct sockaddr*)&local_addr, sizeof(local_addr));        // 将 Socket 与本地某网络接口绑定 
         if(ret != 0 )
         {    
-            if(SNMP_DEBUG) printf("udp bind error \r\n");
+            if(SNMP_DEBUG) ESP_LOGI(TAG, "udp bind error ");
         }
         else
         {
@@ -439,7 +442,7 @@ int snmp_link_function(char *ip,int port)
             (void)setsockopt(snmp_sock, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
             (void)setsockopt(snmp_sock, SOL_SOCKET, SO_RCVTIMEO, &tv_out, sizeof(tv_out));
             (void)setsockopt(snmp_sock, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
-            if(SNMP_DEBUG) printf("udp bind...success... \n");
+            if(SNMP_DEBUG) ESP_LOGI(TAG, "udp bind...success... ");
         }    
         return ret;  
     }
@@ -466,11 +469,11 @@ int8_t snmp_send_function(char* ip,int port,char* data,int len)
     ret = sendto(snmp_sock, data, len, 0, (struct sockaddr *)&remote_addr, sizeof(remote_addr));
     if(ret < 0)
     {
-        if(SNMP_DEBUG) printf("sendto error \r\n");
+        if(SNMP_DEBUG) ESP_LOGI(TAG, "sendto error ");
     }
     else
     {
-        if(SNMP_DEBUG) printf("sendto...success... \n");
+        if(SNMP_DEBUG) ESP_LOGI(TAG, "sendto...success... ");
     }
     return ret;
 }
@@ -498,7 +501,7 @@ int snmp_build_get_packet(uint8_t *packet, int max_len, uint8_t oid,uint8_t bran
         case SNMP_IPC:
             if(oid_ber->ipc_ber_len[sg_snmp_status_t.snmp_ipc_brand][oid] == 0)
             {
-                if(SNMP_DEBUG) printf("ipc ber str is null\n");
+                if(SNMP_DEBUG) ESP_LOGI(TAG, "ipc ber str is null");
                 return 0;
             }
             else 
@@ -511,7 +514,7 @@ int snmp_build_get_packet(uint8_t *packet, int max_len, uint8_t oid,uint8_t bran
         case SNMP_ONV:
             if(oid_ber->onv_ber_len[0][oid] == 0)
             {
-                if(SNMP_DEBUG) printf("onv ber str is null\n");
+                if(SNMP_DEBUG) ESP_LOGI(TAG, "onv ber str is null");
                 return 0;
             }
             else 
@@ -529,7 +532,7 @@ int snmp_build_get_packet(uint8_t *packet, int max_len, uint8_t oid,uint8_t bran
                 case SW_POE_POWER:    
                     if(oid_ber->switch_ber_len[0][oid] == 0)
                     {
-                        if(SNMP_DEBUG) printf("switch ber str is null\n");
+                        if(SNMP_DEBUG) ESP_LOGI(TAG, "switch ber str is null");
                         return 0;
                     }
                     else 
@@ -544,7 +547,7 @@ int snmp_build_get_packet(uint8_t *packet, int max_len, uint8_t oid,uint8_t bran
                 default:
                     if(oid_ber->switch_ber_len[0][oid] == 0)
                     {
-                        if(SNMP_DEBUG) printf("switch ber str is null\n");
+                        if(SNMP_DEBUG) ESP_LOGI(TAG, "switch ber str is null");
                         return 0;
                     }
                     else 
@@ -686,9 +689,12 @@ int snmp_recv_function(uint8_t oid)
     if(len > 0)
     {
         if (SNMP_DEBUG) {
-            printf("SNMP recv: ");
-            for (int i = 0; i < len; i++) printf("%02X ", rcvData[i]);
-            printf("\n");
+            char hex[64];
+            int off = snprintf(hex, sizeof(hex), "SNMP recv: ");
+            for (int i = 0; i < len && i < 16; i++) {
+                off += snprintf(hex + off, sizeof(hex) - off, "%02X ", rcvData[i]);
+            }
+            ESP_LOGD(TAG, "%s", hex);
         }
 
         switch(sg_snmp_status_t.snmp_dev_type)
@@ -745,7 +751,7 @@ int8_t snmp_deal_hikvision_response(uint8_t *buf, int len,uint8_t oid)
 
     if(resp_oid->ipc_ber_len[IPC_HIKVISION][oid] == 0)
     {
-        if(SNMP_DEBUG) printf("ipc oid str is null\n");
+        if(SNMP_DEBUG) ESP_LOGI(TAG, "ipc oid str is null");
         return 0;
     }
     else 
@@ -772,7 +778,7 @@ int8_t snmp_deal_hikvision_response(uint8_t *buf, int len,uint8_t oid)
                     memset(sg_snmp_param_t.ipc_param[IPC_HIKVISION][oid], 0, sizeof(sg_snmp_param_t.ipc_param[IPC_HIKVISION][oid]));
                     int copy_len = (val_len < (int)sizeof(sg_snmp_param_t.ipc_param[IPC_HIKVISION][oid]) - 1) ? val_len : (int)sizeof(sg_snmp_param_t.ipc_param[IPC_HIKVISION][oid]) - 1;
                     memcpy(sg_snmp_param_t.ipc_param[IPC_HIKVISION][oid], &buf[val_start+2], copy_len);
-                    if(SNMP_DEBUG) printf("Device Model: %s", sg_snmp_param_t.ipc_param[IPC_HIKVISION][oid]);
+                    if(SNMP_DEBUG) ESP_LOGI(TAG, "Device Model: %s", sg_snmp_param_t.ipc_param[IPC_HIKVISION][oid]);
 
                     switch(oid)
                     {
@@ -816,7 +822,7 @@ int8_t snmp_deal_dahua_response(uint8_t *buf, int len,uint8_t oid)
 
     if(resp_oid->ipc_ber_len[IPC_DAHUA][oid] == 0)
     {
-        if(SNMP_DEBUG) printf("ipc oid str is null\n");
+        if(SNMP_DEBUG) ESP_LOGI(TAG, "ipc oid str is null");
         return 0;
     }
     else 
@@ -843,7 +849,7 @@ int8_t snmp_deal_dahua_response(uint8_t *buf, int len,uint8_t oid)
                     memset(sg_snmp_param_t.ipc_param[IPC_DAHUA][oid], 0, sizeof(sg_snmp_param_t.ipc_param[IPC_DAHUA][oid]));
                     int copy_len = (val_len < (int)sizeof(sg_snmp_param_t.ipc_param[IPC_DAHUA][oid]) - 1) ? val_len : (int)sizeof(sg_snmp_param_t.ipc_param[IPC_DAHUA][oid]) - 1;
                     memcpy(sg_snmp_param_t.ipc_param[IPC_DAHUA][oid], &buf[val_start+2], copy_len);
-                    if(SNMP_DEBUG) printf("Device Model: %s", sg_snmp_param_t.ipc_param[IPC_DAHUA][oid]);
+                    if(SNMP_DEBUG) ESP_LOGI(TAG, "Device Model: %s", sg_snmp_param_t.ipc_param[IPC_DAHUA][oid]);
                 }
                 else if (buf[val_start] == 0x02) // integer类型
                 {      
@@ -858,7 +864,7 @@ int8_t snmp_deal_dahua_response(uint8_t *buf, int len,uint8_t oid)
                     }
                     sprintf((char *)sg_snmp_param_t.ipc_param[IPC_DAHUA][oid], "%lu", (unsigned long)val);
                     
-                    if(SNMP_DEBUG) printf("Device Model: %s", sg_snmp_param_t.ipc_param[IPC_DAHUA][oid]);
+                    if(SNMP_DEBUG) ESP_LOGI(TAG, "Device Model: %s", sg_snmp_param_t.ipc_param[IPC_DAHUA][oid]);
                 }
             }
         }
@@ -883,7 +889,7 @@ int8_t snmp_deal_switch_response(uint8_t *buf, int len,uint8_t oid)
 
     if(resp_oid->switch_ber_len[0][oid] == 0)
     {
-        if(SNMP_DEBUG) printf("switch oid str is null\n");
+        if(SNMP_DEBUG) ESP_LOGI(TAG, "switch oid str is null");
         return 0;
     }
     else 
@@ -918,7 +924,7 @@ int8_t snmp_deal_switch_response(uint8_t *buf, int len,uint8_t oid)
                                 memset(sg_snmp_param_t.switch_param[0].device_model, 0, sizeof(sg_snmp_param_t.switch_param[0].device_model));
                                 int copy_len = (val_len < (int)sizeof(sg_snmp_param_t.switch_param[0].device_model) - 1) ? val_len : (int)sizeof(sg_snmp_param_t.switch_param[0].device_model) - 1;
                                 memcpy(sg_snmp_param_t.switch_param[0].device_model, &buf[val_start+2], copy_len);
-                                if(SNMP_DEBUG) printf("Device Model: %s", sg_snmp_param_t.switch_param[0].device_model);
+                                if(SNMP_DEBUG) ESP_LOGI(TAG, "Device Model: %s", sg_snmp_param_t.switch_param[0].device_model);
                             }
                         }
                     }

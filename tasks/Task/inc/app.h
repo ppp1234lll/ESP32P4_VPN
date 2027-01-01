@@ -9,6 +9,8 @@
 *        V1.0    2026-12-01   zb/zh    新增 4G 隧道参数 tunnel_param_t、存储标志与读写接口，send_result_e 增加 SR_SENT
 *        V1.1    2026-12-26   --       补齐平台协议枚举与业务接口声明，适配 ESP32-P4 移植
 *        V1.2    2026-12-28   --       新增 app_set_snmp_dev_type_function() 声明
+*        V1.3    2026-12-31   --       删除本机空壳继电器/保护/采集接口与假自愈计数器声明；
+*                                     继电器控制改为真实 app_power_ctrl_function() 走控制板 0xD1
 *    Copyright (C), 2026-2026, 蜂鸟 www.flybee.com
 *********************************************************************************************************
 */
@@ -95,10 +97,17 @@ struct upload_addr
     uint32_t    port;   
 };
 
+/* 设备 ID：32 位整数与 4 字节表示共用同一存储 */
+union device_id
+{
+    uint32_t i;
+    uint8_t  c[4];
+};
+
 // 设备参数
 struct device_param
 {
-    union i_c  id;              // ID
+    union device_id  id;        // ID
     uint8_t  name[52];          // 设备名称
     uint8_t  password[20];      // 设备密码
     uint8_t  default_password;  // 0-已修改过默认密码 1-未修改默认密码
@@ -162,15 +171,13 @@ typedef struct
 
 // 4G 内网穿透隧道参数(浏览器经隧道服务器访问本机 web 与摄像机, 见 cam_tunnel.c)
 // 转发目标由 mode 决定: 0-本机 web(127.0.0.1:80, 需 LWIP_NETIF_LOOPBACK=1), 1~6-摄像机 1~6
-// cam_ip/cam_port 已废弃, 仅为保持 littlefs 中存储结构大小不变而保留
+// 转发目标由 mode 决定: 0-本机 web(127.0.0.1:80) 1~6-摄像机 1~6
 typedef struct
 {
-    uint8_t enable;            // 1-启用(常驻连接隧道服务器) 0-关闭
-    char    host[32];          // 隧道服务器地址(IP 或域名)
+    uint8_t  enable;           // 1-启用(常驻连接隧道服务器) 0-关闭
+    char     host[32];         // 隧道服务器地址(IP 或域名)
     uint16_t port;             // 隧道服务器端口
-    char    token[32];         // 鉴权令牌, 与服务器 --token 一致
-    uint8_t cam_ip[4];         // (已废弃, 保留占位)
-    uint16_t cam_port;         // (已废弃, 保留占位)
+    char     token[32];        // 鉴权令牌, 与服务器 --token 一致
     uint8_t  mode;             // 转发目标: 0-本机 web, 1~6-摄像机 N
     uint8_t  reserved;         /* 显式对齐填充 */
 } tunnel_param_t;
@@ -260,30 +267,17 @@ void app_task_function(void);                                    /* 应用程序
 void app_com_send_function(void);                                /* 通信发送函数 */
 void app_com_time_function(void);                                /* 通信计时函数 */
 void app_task_save_function(void);                               /* 存储任务函数 */
-void app_sw_control_function(void);                              /* 开关控制 */
-void app_detection_collection_param(void);                       /* 检测采集数据: 市电电压/电流/适配器/防雷/箱门/姿态 */
-void app_open_exec_task_function(void);                          /* 开关执行任务 */
 void app_send_data_task_function(uint8_t *buf, uint16_t size);              /* 发送数据任务 */
-void app_sys_net_operate_relay(void);                            /* 系统网络控制继电器 */
-void app_sys_net_relay_reload_num_times(void);                   /* 系统网络继电器重连次数处理 */
-void app_sys_operate_relay(void);                                /* 系统操作继电器 */
 void app_server_link_status_function(void);                      /* 服务器连接状态检测 */
-void app_power_fail_protection_function(void);                   /* 掉电保护 */
-void app_power_open_protection_function(void);                   /* 上电保护 */
-void app_detect_function(void);                                  /* 检测函数 */
 
 /* === 设置函数 === */
-void app_set_switch_control_function(uint8_t mode, uint8_t cmd); /* 设置开关状态 */
 void app_set_com_send_flag_function(uint8_t cmd, uint8_t data);  /* 设置通信发送标志位 */
 void app_set_reply_parameters_function(uint8_t cmd, uint8_t error); /* 设置回复参数 */
 void app_report_reply_parameters_function(uint8_t cmd, uint8_t error); /* 设备主动上报ACK,自动选通道 */
 void app_set_reply_src(uint8_t src);                             /* 记录指令来源通道(回复原路返回) */
 void app_set_send_result_function(send_result_e data);           /* 设置发送结果 */
-void app_set_peripheral_switch(uint8_t cmd, uint8_t data, uint8_t num); /* 设置外设开关状态 */
-int  app_opeare_relay_function(uint8_t num);                     /* 继电器操作 */
 void app_set_sys_opeare_function(uint8_t cmd, uint8_t data);     /* 设置系统操作任务 - 立即回发 */
-void app_set_net_operate_relay_id(uint8_t num);                  /* 设置网络操作继电器ID */
-void app_set_net_reload_num(uint8_t num);                        /* 设置网络重连次数 */
+int  app_power_ctrl_function(uint8_t ch, uint8_t act);           /* 控制板继电器控制：ch 1~3，act 1=开/2=断/3=重启；0=成功 */
 void app_set_save_infor_function(uint32_t flags);                 /* 设置保存信息标志位 */
 void app_set_local_network_function(struct local_ip_t param);    /* 设置本机网络参数 */
 int8_t app_set_transfer_mode_function(uint8_t mode);             /* 设置传输模式, 返回1-改变 0-未变 */
@@ -356,9 +350,6 @@ void *app_get_snmp_oid_function(void);                           /* 获取SNMP O
 tunnel_param_t *app_get_tunnel_param_function(void);             /* 获取4G隧道参数 */
 int8_t app_get_snmp_dev_type_function(void);                     /* 获取SNMP设备类型 */
 void app_set_snmp_dev_type_function(uint8_t type);               /* 设置SNMP目标设备类型(本地测试用，不触发平台上报) */
-uint8_t app_get_vlot_protec_status(void);                        /* 获取电压保护状态 */
-uint8_t app_get_current_status(void);                            /* 获取电流状态 */
-uint8_t app_get_miu_protec_status(void);                         /* 获取漏电保护状态 */
 
 /* === 通信/上报 === */
 void app_report_information_immediately(uint8_t if_save);        /* 立即上报数据 */
@@ -375,8 +366,6 @@ int8_t app_match_password_function(char *password);              /* 密码校验
 int8_t app_match_set_code_function(void);                        /* 确认是否需要修改默认密码 */
 
 /* === 系统/SW === */
-void app_set_lwip_reset_status(uint8_t sta);                     /* 设置网络复位标志位 */
-uint8_t app_get_lwip_reset_status(void);                         /* 获取网络复位标志位 */
 uint16_t app_get_fault_code_function(void);                      /* 获取故障码 */
 void app_system_softreset(void);                                 /* 系统软复位 */
 uint32_t app_get_device_reload_time(void);                       /* 获取设备重连时间 */
@@ -385,9 +374,6 @@ void my_app_run_param_init(void);                                /* 运行参数
 /* === 状态获取 === */
 uint8_t app_get_update_status_function(void);                    /* 获取更新状态 */
 void    app_set_update_status_function(uint8_t flag);             /* 设置更新状态 */
-uint8_t app_get_mcb_status(void);                                /* 获取MCB状态 */
-uint8_t app_get_ln_status(void);                                 /* 获取LN状态 */
-uint8_t app_get_pe_status(void);                                 /* 获取PE状态 */
 
 #endif
 /******************************************  (END OF FILE) **********************************************/

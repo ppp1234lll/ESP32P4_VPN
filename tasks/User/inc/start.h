@@ -7,6 +7,7 @@
 *    修改记录 :
 *        版本号   日期          作者     说明
 *        V1.0    2026-12-26   --       系统启动与业务任务创建入口声明
+*        V1.1    2026-12-31   --       删除空桩声明 PVD_Init
 *********************************************************************************************************
 */
 #ifndef _START_H_
@@ -21,7 +22,6 @@ typedef struct
 } ChipID_t;
 
 /* 提供给其他C文件调用的函数 */
-void PVD_Init(void);  // 初始化PVD 
 void start_bsp_init(void);  // 硬件初始化函数
 void start_get_device_id(void);  // 获取本机ID
 void start_get_device_id_hex(uint32_t *id);

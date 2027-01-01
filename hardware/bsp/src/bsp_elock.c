@@ -11,11 +11,14 @@
 *********************************************************************************************************
 */
 #include "bsp_elock.h"
+#include "esp_log.h"
 #include "esp_err.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <stdio.h>
+
+static const char *TAG = "bsp_elock";
 
 /*
     ESP32P4 硬件资源：
@@ -177,15 +180,15 @@ uint8_t elock_is_locked(void)
 */
 void elock_test(void)
 {
-    printf("\r\n[ELOCK] init state: %s\r\n", elock_is_locked() ? "LOCKED" : "UNLOCKED");
+    ESP_LOGI(TAG, "\r\n[ELOCK] init state: %s", elock_is_locked() ? "LOCKED" : "UNLOCKED");
 
     elock_unlock();
     vTaskDelay(pdMS_TO_TICKS(200));
     elock_poll();
-    printf("[ELOCK] during pulse: %s\r\n", elock_is_locked() ? "LOCKED" : "UNLOCKED");
+    ESP_LOGI(TAG, "[ELOCK] during pulse: %s", elock_is_locked() ? "LOCKED" : "UNLOCKED");
 
     vTaskDelay(pdMS_TO_TICKS(ELOCK_PULSE_MS));
     elock_poll();
-    printf("[ELOCK] after pulse: %s\r\n", elock_is_locked() ? "LOCKED" : "UNLOCKED");
+    ESP_LOGI(TAG, "[ELOCK] after pulse: %s", elock_is_locked() ? "LOCKED" : "UNLOCKED");
 }
 /******************************************  (END OF FILE) **********************************************/

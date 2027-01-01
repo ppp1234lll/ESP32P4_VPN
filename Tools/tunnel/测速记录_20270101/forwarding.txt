@@ -1,0 +1,85 @@
+---- DIRECT compressed ----
+tunnel: state=CONNECTED streams=0 bytes=294 enable=1
+TCP t=229802 id=6 valid=1 cwnd=4426 wnd=29200 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=1
+PATH t=229802 app=0 zin=0 zout=0 comp_us=0 tx=219 ack=46 usb=57042 usb_us=40797 err=0 busy=0
+TCP t=231806 id=6 valid=1 cwnd=4426 wnd=29200 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=1
+PATH t=231806 app=0 zin=0 zout=0 comp_us=0 tx=219 ack=46 usb=57042 usb_us=40797 err=0 busy=0
+TCP t=232808 id=6 valid=1 cwnd=4426 wnd=29200 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=1
+PATH t=232808 app=0 zin=0 zout=0 comp_us=0 tx=219 ack=46 usb=57042 usb_us=40797 err=0 busy=0
+I (235018) cam_tunnel: sid=0x9001 -> target 1 (192.168.1.106:80)
+I (235020) cam_tunnel: sid=0x9001 target 1 connected
+TCP t=233809 id=6 valid=1 cwnd=64064 wnd=65535 flight=26585 free=36775 retry=0 rto=1500 ack_kib=113 q=0 lz=1
+PATH t=233809 app=405504 zin=405504 zout=141224 comp_us=153972 tx=143626 ack=116868 usb=207619 usb_us=147036 err=0 busy=0
+PC code=200 bytes=1420071 conn_ms=26 first_ms=2262 total_ms=3343 kbps=3398.52 sha_ok=1
+TCP t=234809 id=6 valid=1 cwnd=23183 wnd=65535 flight=0 free=63360 retry=0 rto=1500 ack_kib=327 q=0 lz=1
+PATH t=234809 app=1420540 zin=1420540 zout=444687 comp_us=515597 tx=452550 ack=452377 usb=537806 usb_us=322999 err=0 busy=1
+TCP t=235811 id=6 valid=1 cwnd=23183 wnd=65535 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=1
+PATH t=235811 app=1420540 zin=1420540 zout=444687 comp_us=515597 tx=452550 ack=452377 usb=537806 usb_us=322999 err=0 busy=1
+SIGNAL +CESQ:99,99,255,255,11,44
+---- PROXY cold ----
+tunnel: state=CONNECTED streams=0 bytes=452747 enable=1
+TCP t=237815 id=6 valid=1 cwnd=23183 wnd=65535 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=1
+PATH t=237815 app=1420540 zin=1420540 zout=444687 comp_us=515597 tx=452550 ack=452377 usb=537806 usb_us=322999 err=0 busy=1
+I (240252) cam_tunnel: sid=0x9002 -> target 1 (192.168.1.106:80)
+I (240254) cam_tunnel: sid=0x9002 target 1 connected
+TCP t=238816 id=6 valid=1 cwnd=23183 wnd=65535 flight=23002 free=26363 retry=0 rto=1500 ack_kib=13 q=0 lz=1
+PATH t=238816 app=1555708 zin=1555708 zout=494295 comp_us=569283 tx=502884 ack=465714 usb=576131 usb_us=347478 err=0 busy=1
+PC code=200 bytes=1420071 conn_ms=15 first_ms=94 total_ms=1176 kbps=9658.37 sha_ok=1
+TCP t=239819 id=6 valid=1 cwnd=30631 wnd=65535 flight=14855 free=48505 retry=0 rto=1500 ack_kib=412 q=0 lz=1
+PATH t=239819 app=2841080 zin=2841080 zout=889088 comp_us=1038591 tx=904601 ack=889573 usb=1012091 usb_us=662927 err=0 busy=4
+I (243237) cam_tunnel: alive streams=0 bytes=904915 | rx=0KB(0KB/s) tx=883KB(3KB/s) peak=391KB/s | lz=1 in=2841080 out=889088 raw=0 | heap=31627552
+TCP t=241821 id=6 valid=1 cwnd=31991 wnd=65535 flight=0 free=63360 retry=0 rto=2000 ack_kib=0 q=0 lz=1
+PATH t=241821 app=2841080 zin=2841080 zout=889088 comp_us=1038591 tx=904601 ack=904428 usb=1012091 usb_us=662927 err=0 busy=4
+SIGNAL +CESQ:99,99,255,255,11,44
+---- PROXY warm ----
+tunnel: state=CONNECTED streams=0 bytes=904915 enable=1
+TCP t=242823 id=6 valid=1 cwnd=31991 wnd=65535 flight=0 free=63360 retry=0 rto=2000 ack_kib=0 q=0 lz=1
+PATH t=242823 app=2841080 zin=2841080 zout=889088 comp_us=1038591 tx=904601 ack=904428 usb=1012175 usb_us=663041 err=0 busy=4
+PC code=200 bytes=1420071 conn_ms=15 first_ms=118 total_ms=119 kbps=95222.50 sha_ok=1
+TCP t=243825 id=6 valid=1 cwnd=31991 wnd=65535 flight=0 free=63360 retry=0 rto=2000 ack_kib=0 q=0 lz=1
+PATH t=243825 app=2841080 zin=2841080 zout=889088 comp_us=1038591 tx=904601 ack=904428 usb=1012175 usb_us=663041 err=0 busy=4
+TCP t=245829 id=6 valid=1 cwnd=31991 wnd=65535 flight=0 free=63360 retry=0 rto=2000 ack_kib=0 q=0 lz=1
+PATH t=245829 app=2841080 zin=2841080 zout=889088 comp_us=1038591 tx=904601 ack=904428 usb=1012175 usb_us=663041 err=0 busy=4
+SIGNAL +CESQ:99,99,255,255,8,41
+CACHE hits=1 bytes=1420071
+tunnel: state=CONNECTED streams=0 bytes=904915 enable=1
+esp32> I (249230) cam_tunnel: param changed, reconnect
+I (249236) cam_tunnel: connecting server:7100 ...
+I (249388) cam_tunnel: connected server:7100 dev=local, forward local web + 3 camera(s)
+TCP t=249853 id=7 valid=1 cwnd=4409 wnd=29200 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=0
+PATH t=249853 app=2841080 zin=2841080 zout=889088 comp_us=1038591 tx=904630 ack=29 usb=1012574 usb_us=663420 err=0 busy=4
+---- RAW plain ----
+tunnel: state=CONNECTED streams=0 bytes=904949 enable=1
+TCP t=250855 id=7 valid=1 cwnd=4409 wnd=29200 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=0
+PATH t=250855 app=2841080 zin=2841080 zout=889088 comp_us=1038591 tx=904630 ack=29 usb=1012574 usb_us=663420 err=0 busy=4
+I (253750) cam_tunnel: sid=0x9001 -> target 1 (192.168.1.106:80)
+I (253751) cam_tunnel: sid=0x9001 target 1 connected
+TCP t=251858 id=7 valid=1 cwnd=4409 wnd=29200 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=0
+PATH t=251858 app=2841080 zin=2841080 zout=889088 comp_us=1038591 tx=904630 ack=29 usb=1012574 usb_us=663420 err=0 busy=4
+TCP t=252859 id=7 valid=1 cwnd=23183 wnd=65535 flight=23120 free=0 retry=0 rto=2000 ack_kib=297 q=17396 lz=0
+PATH t=252859 app=3226232 zin=2841080 zout=889088 comp_us=1038591 tx=1273331 ack=305370 usb=1359727 usb_us=960227 err=0 busy=103
+TCP t=253862 id=7 valid=1 cwnd=25871 wnd=65535 flight=25840 free=0 retry=0 rto=2000 ack_kib=574 q=17097 lz=0
+PATH t=253862 app=3814872 zin=2841080 zout=889088 comp_us=1038591 tx=1863715 ack=895754 usb=1977081 usb_us=1480859 err=0 busy=296
+TCP t=254866 id=7 valid=1 cwnd=38111 wnd=65535 flight=37552 free=0 retry=0 rto=1500 ack_kib=297 q=31365 lz=0
+PATH t=254866 app=4134360 zin=2841080 zout=889088 comp_us=1038591 tx=2169715 ack=1201754 usb=2307525 usb_us=1755656 err=0 busy=492
+TCP t=256872 id=7 valid=1 cwnd=40831 wnd=65535 flight=40800 free=0 retry=0 rto=2500 ack_kib=31 q=31668 lz=0
+PATH t=256872 app=4206040 zin=2841080 zout=889088 comp_us=1038591 tx=2241267 ack=1273306 usb=2385379 usb_us=1789981 err=0 busy=849
+TCP t=257872 id=7 valid=1 cwnd=42191 wnd=65535 flight=42160 free=0 retry=0 rto=3000 ack_kib=23 q=29771 lz=0
+PATH t=257872 app=4228568 zin=2841080 zout=889088 comp_us=1038591 tx=2265747 ack=1297786 usb=2412287 usb_us=1796717 err=0 busy=1024
+TCP t=258876 id=7 valid=1 cwnd=43551 wnd=65535 flight=43520 free=0 retry=0 rto=3000 ack_kib=43 q=18033 lz=0
+PATH t=258876 app=4261620 zin=2841080 zout=889088 comp_us=1038591 tx=2310627 ack=1342666 usb=2460405 usb_us=1819474 err=0 busy=1202
+TCP t=259876 id=7 valid=1 cwnd=43551 wnd=65535 flight=43520 free=1007 retry=0 rto=3000 ack_kib=18 q=0 lz=0
+PATH t=259876 app=4261620 zin=2841080 zout=889088 comp_us=1038591 tx=2328660 ack=1361706 usb=2480243 usb_us=1825124 err=0 busy=1356
+PC code=200 bytes=1420071 conn_ms=30 first_ms=106 total_ms=8389 kbps=1354.15 sha_ok=1
+TCP t=260879 id=7 valid=1 cwnd=46271 wnd=65535 flight=0 free=63360 retry=0 rto=3500 ack_kib=60 q=0 lz=0
+PATH t=260879 app=4261620 zin=2841080 zout=889088 comp_us=1038591 tx=2328660 ack=1424059 usb=2499874 usb_us=1837291 err=0 busy=1356
+TCP t=261882 id=7 valid=1 cwnd=46271 wnd=65535 flight=0 free=63360 retry=0 rto=3500 ack_kib=0 q=0 lz=0
+PATH t=261882 app=4261620 zin=2841080 zout=889088 comp_us=1038591 tx=2328660 ack=1424059 usb=2499874 usb_us=1837291 err=0 busy=1356
+SIGNAL +CESQ:99,99,255,255,16,46
+esp32> I (265297) cam_tunnel: param changed, reconnect
+I (265302) cam_tunnel: connecting server:7100 ...
+esp32> I (265344) cam_tunnel: connected server:7100 dev=local, forward local web + 3 camera(s)
+I (265368) cam_tunnel: tx compression enabled (server server:7100)
+TCP t=266811 id=8 valid=1 cwnd=4411 wnd=29200 flight=0 free=63360 retry=0 rto=1500 ack_kib=0 q=0 lz=1
+PATH t=266811 app=4261620 zin=2841080 zout=889088 comp_us=1038591 tx=2328696 ack=31 usb=2500334 usb_us=1837668 err=0 busy=1356
+tunnel: state=CONNECTED streams=0 bytes=2329144 enable=1

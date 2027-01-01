@@ -1,9 +1,9 @@
 /*
 *********************************************************************************************************
 *    函 数 名: HTTP 分片上传内核
-*    功能说明: upload_http.c
-*    形    参: V1.5
-*    返 回 值: 三步分片上传(start -> chunk -> finish)，传输层无关
+*    功能说明: upload_http.c（基于 ESP-IDF 内置 esp_http_client + mbedtls MD5）
+*    形    参: V2.0
+*    返 回 值: 三步分片上传(start -> chunk -> finish)，传输层由 esp_http_client 承载
 *    修改记录 :
 *        版本号   日期          作者     说明
 *        V1.0    2026-11-23   zb/zh    建立文件头
@@ -14,50 +14,112 @@
 *        V1.5    2026-11-23   zb/zh    上传 deviceSn 的 6 位十六进制改为小写(%06lx)，与上报帧 TID 格式一致(如 0b2cc3)
 *        V1.6    2026-12-07   zb/zh    上传 deviceSn 改回 6 位大写十六进制(%06lX)，与平台设备编号 0B2CC3 一致
 *        V1.7    2026-12-26   --       移植 HTTP 文件上传实现并适配 lwIP v6 与 ML353 MIP 通道
-*        V1.8   2026-12-26   --       头文件引用统一：汇总头改引 main.h、功能开关引 config.h（删除重复的
-*                                     app_biz.h/appconfig.h）
+*        V1.8    2026-12-26   --       头文件引用统一：汇总头改引 main.h、功能开关引 config.h
+*        V2.0    2026-12-29   --       移除手写 HTTP 组包/响应解析与自定义 socket 回调，改用
+*                                      esp_http_client；手写 MD5 改用 mbedtls/md.h
+*        V2.1    2026-12-31   --       新增 upload_http_file_function_ex() 与 upload_http_source_t 通用数据源
+*                                      回调（用于 USB 摄像头抓拍照片按 PHOTO 类型上传）；上传入口加互斥锁保护
+*                                      静态会话上下文 s_ctx/s_body/s_chunk，避免与日志上传并发冲突
+*        V2.2    2026-12-31   --       修复 start 应答 uploadId 解析：平台实际返回 {"code":200,"data":{"uploadId":"..."}}
+*                                      （uploadId 嵌套在 data 内，原只查顶层导致 -27）；兼容顶层 uploadId、data.uploadId
+*                                      与 data 为字符串三种形式；start 失败补充打印服务端应答体
 *    Copyright (C), 2026-2026, 蜂鸟 www.flybee.com
 *********************************************************************************************************
 */
 #include "upload_http.h"
 #include "upload.h"
 #include "main.h"
+#include "http_client.h"
+#include "cJSON.h"
+#include "mbedtls/md.h"
+
+static const char *TAG = "upload_http";
 
 /* multipart/form-data 分片上传边界 */
 #define UPLOAD_HTTP_BOUNDARY              "----FNLOG_UPLOAD_BOUNDARY"
-#define UPLOAD_HTTP_HEADER_MAX            512    /* HTTP 请求头缓冲 */
 #define UPLOAD_HTTP_FORM_MAX              512    /* multipart 表单头缓冲 */
 #define UPLOAD_HTTP_TAIL_MAX              64     /* multipart 结束边界缓冲 */
 #define UPLOAD_HTTP_BODY_MAX              (UPLOAD_HTTP_FORM_MAX + UPLOAD_HTTP_CHUNK_SIZE + UPLOAD_HTTP_TAIL_MAX)
-#define UPLOAD_HTTP_RESP_MAX             1024    /* HTTP 应答缓冲 */
-#define UPLOAD_HTTP_RECV_TIMEOUT_MS      10000U  /* 等待应答超时(ms) */
-#define UPLOAD_HTTP_CHUNK_RETRY_MAX      3       /* 分片上传失败重试次数 */
-#define UPLOAD_HTTP_API_CODE_OK          200     /* 接口 JSON 成功 code 值 */
-#define UPLOAD_HTTP_MD5_HEX_MAX          33U     /* MD5 十六进制字符串长度(32+1) */
+#define UPLOAD_HTTP_RESP_MAX              1024   /* 响应体缓冲 */
+#define UPLOAD_HTTP_RECV_TIMEOUT_MS       10000U /* 网络超时(ms) */
+#define UPLOAD_HTTP_CHUNK_RETRY_MAX       3      /* 分片上传失败重试次数 */
+#define UPLOAD_HTTP_API_CODE_OK           200    /* 接口 JSON 成功 code 值 */
+#define UPLOAD_HTTP_MD5_HEX_MAX           33U    /* MD5 十六进制字符串长度(32+1) */
 
 /*
- * 上传会话上下文: 集中保存一次上传的所有共享状态,
- * 使各函数无需层层传参(参照 update_http.c 的 sg_http_update_param)。
+ * 上传会话上下文: 集中保存一次上传的所有共享状态
  */
 typedef struct
 {
-    const upload_http_transport_t *tp; /* 传输层回调 */
     char        host[16];              /* 服务器 IP(来自 sg_uploadparam_t) */
     uint16_t    port;
+    bool        via_rndis;               /* 是否走 4G PPP 网卡 */
     const char *file_name;             /* 上传日志文件名(来自 log.c) */
     uint8_t     md5_enable;            /* finish 是否携带 md5 */
-    uint8_t     need_reconnect;        /* 1: 下次发送前需重连(服务端 close / 断链) */
     uint32_t    total_chunks;          /* 总分片数 */
     char        upload_id[UPLOAD_HTTP_UPLOAD_ID_MAX];
     char        md5_hex[UPLOAD_HTTP_MD5_HEX_MAX];
-    char        resp[UPLOAD_HTTP_RESP_MAX]; /* HTTP 应答缓冲 */
+    char        resp[UPLOAD_HTTP_RESP_MAX]; /* HTTP 响应体缓冲 */
     int         resp_len;                   /* 已接收字节数 */
     int         status;                     /* 最近一次 HTTP 状态码 */
 } upload_http_ctx_t;
 
 static upload_http_ctx_t s_ctx;
-static uint8_t s_body[UPLOAD_HTTP_BODY_MAX]; /* chunk multipart body 组包缓冲 */
-static uint8_t s_chunk[UPLOAD_HTTP_CHUNK_SIZE]; /* 分片文件读缓冲 */
+static uint8_t s_body[UPLOAD_HTTP_BODY_MAX];     /* chunk multipart body 组包缓冲 */
+static uint8_t s_chunk[UPLOAD_HTTP_CHUNK_SIZE];  /* 分片文件读缓冲 */
+static SemaphoreHandle_t s_upload_api_mutex = NULL; /* 上传会话互斥锁（保护 s_ctx/s_body/s_chunk） */
+static portMUX_TYPE s_upload_api_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static int upload_http_api_ok(void);             /* 前置声明：upload_http_post_chunk 在前部调用 */
+
+/*
+*********************************************************************************************************
+*    函 数 名: upload_http_session_lock
+*    功能说明: 获取上传会话互斥锁（懒初始化信号量，保护静态会话缓冲不被并发上传任务覆盖）
+*    形    参: 无
+*    返 回 值: 无
+*********************************************************************************************************
+*/
+static void upload_http_session_lock(void)
+{
+    SemaphoreHandle_t m;
+
+    if (s_upload_api_mutex == NULL)
+    {
+        m = xSemaphoreCreateMutex();
+        portENTER_CRITICAL(&s_upload_api_mux);
+        if (s_upload_api_mutex == NULL)
+        {
+            s_upload_api_mutex = m;
+            m = NULL;
+        }
+        portEXIT_CRITICAL(&s_upload_api_mux);
+        if (m != NULL)
+        {
+            vSemaphoreDelete(m);
+        }
+    }
+    if (s_upload_api_mutex != NULL)
+    {
+        (void)xSemaphoreTake(s_upload_api_mutex, portMAX_DELAY);
+    }
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: upload_http_session_unlock
+*    功能说明: 释放上传会话互斥锁
+*    形    参: 无
+*    返 回 值: 无
+*********************************************************************************************************
+*/
+static void upload_http_session_unlock(void)
+{
+    if (s_upload_api_mutex != NULL)
+    {
+        (void)xSemaphoreGive(s_upload_api_mutex);
+    }
+}
 
 /*
 *********************************************************************************************************
@@ -113,365 +175,97 @@ static void upload_http_md5_to_hex(const unsigned char *digest, char *out)
 
 /*
 *********************************************************************************************************
-*    函 数 名: upload_http_save_response
-*    功能说明: 供传输层 recv 回调调用,将收到的数据追加到应答缓冲。
-*    返 回 值: 0 成功,-1 溢出/无效。
+*    函 数 名: upload_http_on_data
+*    功能说明: 响应体流式回调，追加到 s_ctx.resp（esp_http_client 已剥离 HTTP 头）
 *********************************************************************************************************
 */
-int upload_http_save_response(const uint8_t *data, int data_len)
+static int upload_http_on_data(void *ctx, const uint8_t *data, size_t len)
 {
-    if ((data == NULL) || (data_len <= 0))
+    int avail;
+
+    (void)ctx;
+    avail = (int)sizeof(s_ctx.resp) - 1 - s_ctx.resp_len;
+    if (avail <= 0)
     {
-        return -1;
+        return 0;
     }
-    if ((s_ctx.resp_len + data_len) >= (int)sizeof(s_ctx.resp))
+    if ((int)len > avail)
     {
-        data_len = (int)sizeof(s_ctx.resp) - 1 - s_ctx.resp_len;
+        len = (size_t)avail;
     }
-    if (data_len <= 0)
-    {
-        return -1;
-    }
-    memcpy(s_ctx.resp + s_ctx.resp_len, data, (size_t)data_len);
-    s_ctx.resp_len += data_len;
+    memcpy(s_ctx.resp + s_ctx.resp_len, data, len);
+    s_ctx.resp_len += (int)len;
     s_ctx.resp[s_ctx.resp_len] = '\0';
     return 0;
 }
 
 /*
 *********************************************************************************************************
-*    函 数 名: upload_http_response_complete
-*    功能说明: 判断应答是否收完(chunked 结束块 或 Content-Length 满足)。
+*    函 数 名: upload_http_post
+*    功能说明: 通过 esp_http_client 发送 POST 请求并收集响应体
+*    形    参: path         请求路径(含 query)
+*              content_type Content-Type 头内容，NULL 表示不设置
+*              post_data    请求体，NULL 表示无请求体
+*              post_len     请求体长度
+*    返 回 值: 0 成功(HTTP 2xx)，-1 失败
 *********************************************************************************************************
 */
-static int upload_http_response_complete(void)
+static int upload_http_post(const char *path, const char *content_type,
+                            const uint8_t *post_data, size_t post_len)
 {
-    const char *head_end;
-    const char *pt;
-    int body_size = 0;
-
-    head_end = strstr(s_ctx.resp, "\r\n\r\n");
-    if (head_end == NULL)
-    {
-        return 0;
-    }
-
-    pt = strstr(s_ctx.resp, "Transfer-Encoding:");
-    if ((pt != NULL) && (pt < head_end))
-    {
-        return (strstr(head_end, "\r\n0\r\n\r\n") != NULL) ? 1 : 0;
-    }
-
-    pt = strstr(s_ctx.resp, "Content-Length:");
-    if ((pt == NULL) || (sscanf(pt, "Content-Length: %d", &body_size) != 1))
-    {
-        return 1; /* 无长度信息, 视为已收完 */
-    }
-    return ((s_ctx.resp_len - (int)(head_end - s_ctx.resp) - 4) >= body_size) ? 1 : 0;
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: upload_http_resp_wants_close
-*    功能说明: 应答头是否含 Connection: close(服务端主动关连接,下一请求须重连)。
-*********************************************************************************************************
-*/
-static int upload_http_resp_wants_close(void)
-{
-    const char *head_end;
-    const char *p;
-    const char *v;
-
-    head_end = strstr(s_ctx.resp, "\r\n\r\n");
-    if (head_end == NULL)
-    {
-        return 0;
-    }
-
-    p = s_ctx.resp;
-    while ((p != NULL) && (p < head_end))
-    {
-        p = strstr(p, "Connection:");
-        if ((p == NULL) || (p >= head_end))
-        {
-            break;
-        }
-        v = p + 11;
-        while ((v < head_end) && ((*v == ' ') || (*v == '\t')))
-        {
-            v++;
-        }
-        if (((head_end - v) >= 5) &&
-            ((v[0] == 'c') || (v[0] == 'C')) &&
-            ((v[1] == 'l') || (v[1] == 'L')) &&
-            ((v[2] == 'o') || (v[2] == 'O')) &&
-            ((v[3] == 's') || (v[3] == 'S')) &&
-            ((v[4] == 'e') || (v[4] == 'E')))
-        {
-            return 1;
-        }
-        p = v;
-    }
-    return 0;
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: upload_http_reconnect
-*    功能说明: 关闭旧连接并重新建立 TCP,用于分片断点续传时服务端 Connection: close / 断链后恢复。
-*    返 回 值: 0 成功,-1 失败。
-*********************************************************************************************************
-*/
-static int upload_http_reconnect(void)
-{
-    uint8_t retry;
-
-    if ((s_ctx.tp == NULL) || (s_ctx.tp->connect_fn == NULL) || (s_ctx.tp->close_fn == NULL))
-    {
-        return -1;
-    }
-
-    s_ctx.tp->close_fn();
-    vTaskDelay(100);
-
-    for (retry = 0U; retry < 3U; retry++)
-    {
-        if (s_ctx.tp->connect_fn(s_ctx.host, s_ctx.port) == 0)
-        {
-            s_ctx.need_reconnect = 0U;
-            return 0;
-        }
-        vTaskDelay(100);
-    }
-    s_ctx.need_reconnect = 1U;
-    return -1;
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: upload_http_ensure_connected
-*    功能说明: 若标记需重连则主动重连,保证下一请求有可用链路。
-*    返 回 值: 0 成功,-1 失败。
-*********************************************************************************************************
-*/
-static int upload_http_ensure_connected(void)
-{
-    if (s_ctx.need_reconnect == 0U)
-    {
-        return 0;
-    }
-    return upload_http_reconnect();
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: upload_http_recv
-*    功能说明: 循环调用 transport->recv 收取应答直至完整或超时,并解析 HTTP 状态码到 s_ctx.status。
-*    返 回 值: 0 成功,-1 失败。
-*********************************************************************************************************
-*/
-static int upload_http_recv(void)
-{
-    uint32_t begin = HAL_GetTick();
-    const char *pt;
-    int got;
-    int r;
-    int link_down = 0;
+    http_client_req_t req = {0};
+    int status = 0;
 
     s_ctx.resp_len = 0;
     s_ctx.resp[0] = '\0';
     s_ctx.status = 0;
 
-    while ((HAL_GetTick() - begin) < UPLOAD_HTTP_RECV_TIMEOUT_MS)
-    {
-        got = 0;
-        r = s_ctx.tp->recv_fn(&got);
-        if (r == -3)
-        {
-            link_down = 1; /* 链路断开,尝试解析已收内容 */
-            break;
-        }
-        if (r != 0)
-        {
-            s_ctx.need_reconnect = 1U;
-            return -1;
-        }
+    req.host = s_ctx.host;
+    req.port = s_ctx.port;
+    req.path = path;
+    req.method = HTTP_METHOD_POST;
+    req.content_type = content_type;
+    req.post_data = post_data;
+    req.post_len = post_len;
+    req.via_rndis = s_ctx.via_rndis;
+    req.timeout_ms = UPLOAD_HTTP_RECV_TIMEOUT_MS;
+    req.on_data = upload_http_on_data;
+    req.out_status = &status;
 
-        if (got > 0)
-        {
-            begin = HAL_GetTick();
-            if (upload_http_response_complete())
-            {
-                break;
-            }
-        }
-        else
-        {
-            if (upload_http_response_complete())
-            {
-                break;
-            }
-            vTaskDelay(10);
-        }
-    }
-
-    pt = strstr(s_ctx.resp, "HTTP/");
-    if ((pt == NULL) || (sscanf(pt, "HTTP/%*d.%*d %d", &s_ctx.status) != 1))
-    {
-        s_ctx.need_reconnect = 1U;
-        return -1;
-    }
-
-    /* 服务端 Connection: close 或收包过程断链: 本应答可用,但后续请求须重连 */
-    if (link_down || upload_http_resp_wants_close())
-    {
-        s_ctx.need_reconnect = 1U;
-    }
-    return 0;
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: upload_http_json_int / upload_http_json_str
-*    功能说明: 从应答中按 "key" 提取整型/字符串字段(直接在原始应答里搜索,无需先解码)。
-*    返 回 值: 0 成功,-1 失败。
-*********************************************************************************************************
-*/
-static int upload_http_json_int(const char *key, int *out)
-{
-    char pat[24];
-    const char *p;
-
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    p = strstr(s_ctx.resp, pat);
-    if (p == NULL)
+    if (http_client_request(&req) != 0)
     {
         return -1;
     }
-    p = strchr(p, ':');
-    if (p == NULL)
-    {
-        return -1;
-    }
-    return (sscanf(p + 1, "%d", out) == 1) ? 0 : -1;
-}
-
-/*******************************************************************************************************
-*    函 数 名: upload_http_json_str
-*    功能说明: upload_http_json_str（业务接口实现）
-*    形    参: key、out、size
-*    返 回 值: static int
-*******************************************************************************************************/
-static int upload_http_json_str(const char *key, char *out, uint32_t size)
-{
-    char pat[24];
-    const char *p;
-    const char *e;
-    int len;
-
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    p = strstr(s_ctx.resp, pat);
-    if (p == NULL)
-    {
-        return -1;
-    }
-    p = strchr(p, ':');
-    if (p == NULL)
-    {
-        return -1;
-    }
-    p++;
-    while ((*p == ' ') || (*p == '\t') || (*p == '\"'))
-    {
-        p++;
-    }
-    e = p;
-    while ((*e != '\0') && (*e != '\"') && (*e != ',') && (*e != '}'))
-    {
-        e++;
-    }
-    len = (int)(e - p);
-    if ((len <= 0) || (len >= (int)size))
-    {
-        return -1;
-    }
-    memcpy(out, p, (size_t)len);
-    out[len] = '\0';
-    return 0;
-}
-
-/*
-*********************************************************************************************************
-*    函 数 名: upload_http_api_ok
-*    功能说明: 校验应答 JSON 的 code 字段是否为 200。
-*    返 回 值: 0 是,-1 否。
-*********************************************************************************************************
-*/
-static int upload_http_api_ok(void)
-{
-    int code = 0;
-    return ((upload_http_json_int("code", &code) == 0) && (code == UPLOAD_HTTP_API_CODE_OK)) ? 0 : -1;
+    s_ctx.status = status;
+    return ((status >= 200) && (status < 300)) ? 0 : -1;
 }
 
 /*
 *********************************************************************************************************
 *    函 数 名: upload_http_post_query
-*    功能说明: 发送无请求体的 POST(start/finish),收应答。
-*    返 回 值: 0 成功(HTTP 2xx),-1 失败。
+*    功能说明: 发送无请求体的 POST(start/finish)，收应答。
+*    返 回 值: 0 成功(HTTP 2xx)，-1 失败。
 *********************************************************************************************************
 */
-static int upload_http_post_query(const char *path, int keep_alive)
+static int upload_http_post_query(const char *path)
 {
-    char hdr[UPLOAD_HTTP_HEADER_MAX];
-    int n;
-
-    if (upload_http_ensure_connected() != 0)
-    {
-        return -1;
-    }
-
-    n = snprintf(hdr, sizeof(hdr),
-                 "POST %s HTTP/1.1\r\n"
-                 "Host: %s:%u\r\n"
-                 "Content-Length: 0\r\n"
-                 "Connection: %s\r\n\r\n",
-                 path, s_ctx.host, (unsigned int)s_ctx.port,
-                 keep_alive ? "keep-alive" : "close");
-    if ((n < 0) || (n >= (int)sizeof(hdr)))
-    {
-        return -1;
-    }
-    if (s_ctx.tp->send_fn((const uint8_t *)hdr, (uint32_t)n) != 0)
-    {
-        s_ctx.need_reconnect = 1U;
-        return -1;
-    }
-    if (upload_http_recv() != 0)
-    {
-        return -1;
-    }
-    return ((s_ctx.status >= 200) && (s_ctx.status < 300)) ? 0 : -1;
+    return upload_http_post(path, NULL, NULL, 0U);
 }
 
 /*
 *********************************************************************************************************
 *    函 数 名: upload_http_post_chunk
-*    功能说明: 组 multipart 分片请求(header 与 body 分两次发送),收应答并校验 code==200。
-*    返 回 值: 0 成功,-1 失败。
+*    功能说明: 组 multipart 分片请求并通过 esp_http_client 发送，收应答并校验 code==200。
+*    返 回 值: 0 成功，-1 失败。
 *********************************************************************************************************
 */
 static int upload_http_post_chunk(uint32_t index, const uint8_t *data, uint16_t len)
 {
-    char hdr[UPLOAD_HTTP_HEADER_MAX];
+    char content_type[128];
     uint32_t pos;
     int n;
 
-    if (upload_http_ensure_connected() != 0)
-    {
-        return -1;
-    }
-
-    /* 1) multipart body */
+    /* multipart body */
     n = snprintf((char *)s_body, UPLOAD_HTTP_BODY_MAX,
                  "--%s\r\nContent-Disposition: form-data; name=\"uploadId\"\r\n\r\n%s\r\n"
                  "--%s\r\nContent-Disposition: form-data; name=\"chunkIndex\"\r\n\r\n%lu\r\n"
@@ -487,47 +281,93 @@ static int upload_http_post_chunk(uint32_t index, const uint8_t *data, uint16_t 
     pos = (uint32_t)n;
     memcpy(s_body + pos, data, len);
     pos += len;
-    n = snprintf((char *)s_body + pos, UPLOAD_HTTP_BODY_MAX - pos, "\r\n--%s--\r\n", UPLOAD_HTTP_BOUNDARY);
+
+    n = snprintf((char *)s_body + pos, UPLOAD_HTTP_BODY_MAX - pos, "\r\n--%s--\r\n",
+                 UPLOAD_HTTP_BOUNDARY);
     if (n < 0)
     {
         return -1;
     }
     pos += (uint32_t)n;
 
-    /* 2) 请求头(Content-Length = body 长度) */
-    n = snprintf(hdr, sizeof(hdr),
-                 "POST %s HTTP/1.1\r\n"
-                 "Host: %s:%u\r\n"
-                 "Content-Type: multipart/form-data; boundary=%s\r\n"
-                 "Content-Length: %lu\r\n"
-                 "Connection: keep-alive\r\n\r\n",
-                 UPLOAD_HTTP_PATH_CHUNK, s_ctx.host, (unsigned int)s_ctx.port,
-                 UPLOAD_HTTP_BOUNDARY, (unsigned long)pos);
-    if ((n < 0) || (n >= (int)sizeof(hdr)))
-    {
-        return -1;
-    }
+    snprintf(content_type, sizeof(content_type),
+             "multipart/form-data; boundary=%s", UPLOAD_HTTP_BOUNDARY);
 
-    /* 3) 先发 header 再发 body,然后收应答 */
-    if (s_ctx.tp->send_fn((const uint8_t *)hdr, (uint32_t)n) != 0)
-    {
-        s_ctx.need_reconnect = 1U;
-        return -1;
-    }
-    if (s_ctx.tp->send_fn(s_body, pos) != 0)
-    {
-        s_ctx.need_reconnect = 1U;
-        return -1;
-    }
-    if (upload_http_recv() != 0)
-    {
-        return -1;
-    }
-    if ((s_ctx.status < 200) || (s_ctx.status >= 300))
+    if (upload_http_post(UPLOAD_HTTP_PATH_CHUNK, content_type, s_body, pos) != 0)
     {
         return -1;
     }
     return upload_http_api_ok();
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: upload_http_json_int
+*    功能说明: 从响应体中按 "key" 提取整型字段。
+*    形    参: key 字段名；out 输出整型指针
+*    返 回 值: 0 成功，-1 失败。
+*********************************************************************************************************
+*/
+static int upload_http_json_int(const char *key, int *out)
+{
+    cJSON *root = cJSON_ParseWithLength(s_ctx.resp, (size_t)s_ctx.resp_len);
+    cJSON *item = root ? cJSON_GetObjectItemCaseSensitive(root, key) : NULL;
+    int ret = -1;
+
+    if (cJSON_IsNumber(item))
+    {
+        *out = item->valueint;
+        ret = 0;
+    }
+    cJSON_Delete(root);
+    return ret;
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: upload_http_json_upload_id
+*    功能说明: 从 start 应答 JSON 中提取 uploadId：兼容顶层 "uploadId"、"data":{"uploadId":...} 及 "data":"..." 三种格式
+*    形    参: out : 输出缓冲；size : 缓冲容量
+*    返 回 值: 0 成功，-1 未找到有效 uploadId
+*********************************************************************************************************
+*/
+static int upload_http_json_upload_id(char *out, uint32_t size)
+{
+    cJSON *root = cJSON_ParseWithLength(s_ctx.resp, (size_t)s_ctx.resp_len);
+    cJSON *item = root ? cJSON_GetObjectItemCaseSensitive(root, "uploadId") : NULL;
+    cJSON *data = root ? cJSON_GetObjectItemCaseSensitive(root, "data") : NULL;
+    int ret = -1;
+
+    if (cJSON_IsObject(data))
+    {
+        item = cJSON_GetObjectItemCaseSensitive(data, "uploadId");
+    }
+    else if (cJSON_IsString(data))
+    {
+        item = data;
+    }
+
+    if (cJSON_IsString(item) && (item->valuestring != NULL) &&
+        (item->valuestring[0] != '\0') && (strlen(item->valuestring) < size))
+    {
+        strcpy(out, item->valuestring);
+        ret = 0;
+    }
+    cJSON_Delete(root);
+    return ret;
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: upload_http_api_ok
+*    功能说明: 校验应答 JSON 的 code 字段是否为 200。
+*    返 回 值: 0 是，-1 否。
+*********************************************************************************************************
+*/
+static int upload_http_api_ok(void)
+{
+    int code = 0;
+    return ((upload_http_json_int("code", &code) == 0) && (code == UPLOAD_HTTP_API_CODE_OK)) ? 0 : -1;
 }
 
 /*
@@ -555,96 +395,114 @@ static int8_t upload_http_do_start(const upload_http_request_t *request, uint32_
         return UPLOAD_HTTP_ERR_PARAM;
     }
 
-    DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] start URL=http://%s:%u%s\n",
+    ESP_LOGD(TAG,"[UPLOAD] start URL=http://%s:%u%s\n",
                  s_ctx.host, (unsigned int)s_ctx.port, query);
-    if (upload_http_post_query(query, 1) != 0)
+    if (upload_http_post_query(query) != 0)
     {
         return (s_ctx.status == 0) ? UPLOAD_HTTP_ERR_RESPONSE : UPLOAD_HTTP_ERR_STATUS;
     }
     {
         int api_ok = upload_http_api_ok();
-        int id_ret = upload_http_json_str("uploadId", s_ctx.upload_id, sizeof(s_ctx.upload_id));
-        const char *body = strstr(s_ctx.resp, "\r\n\r\n");
+        int id_ret = upload_http_json_upload_id(s_ctx.upload_id, sizeof(s_ctx.upload_id));
         int code = -1;
         (void)upload_http_json_int("code", &code);
-        DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] start parse: api_ok=%d code=%d id_ret=%d id=[%s]\n",
+        ESP_LOGD(TAG,"[UPLOAD] start parse: api_ok=%d code=%d id_ret=%d id=[%s]\n",
                api_ok, code, id_ret, s_ctx.upload_id);
         if ((api_ok != 0) || (id_ret != 0) || (s_ctx.upload_id[0] == '\0'))
         {
-            body = (body != NULL) ? (body + 4) : s_ctx.resp;
-            DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] start response body=%.400s\n", body);
+            ESP_LOGD(TAG,"[UPLOAD] start response body=%.400s\n", s_ctx.resp);
+            ESP_LOGW("upload_http", "start parse failed (code=%d, len=%d): %.400s",
+                     code, s_ctx.resp_len, s_ctx.resp);
             return UPLOAD_HTTP_ERR_RESPONSE;
         }
     }
-    DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] start ok, uploadId=%s\n", s_ctx.upload_id);
+    ESP_LOGD(TAG,"[UPLOAD] start ok, uploadId=%s\n", s_ctx.upload_id);
     return UPLOAD_HTTP_OK;
 }
 
 /*
 *********************************************************************************************************
 *    函 数 名: upload_http_upload_chunks
-*    功能说明: 第 2 步——从日志明文流按 1KB 分片循环读取并上传(带重试),按需累计并生成 MD5。
+*    功能说明: 第 2 步——从数据源（source 为 NULL 时取日志明文流）按 1KB 分片循环读取并上传(带重试),按需生成 MD5。
+*    形    参: source 自定义数据源回调，NULL 表示默认日志明文流
 *    返 回 值: UPLOAD_HTTP_OK 或错误码。
 *********************************************************************************************************
 */
-static int8_t upload_http_upload_chunks(void)
+static int8_t upload_http_upload_chunks(const upload_http_source_t *source)
 {
-    MD5_CTX md5;
+    mbedtls_md_context_t md5_ctx;
+    const mbedtls_md_info_t *md5_info = mbedtls_md_info_from_type(MBEDTLS_MD_MD5);
     unsigned char digest[16];
+    bool md5_inited = false;
+    bool stream_opened = false;
+    int8_t ret = UPLOAD_HTTP_OK;
     uint32_t idx;
     uint32_t done = 0U;
     int read_len;
     int retry;
+    int open_ret;
 
-    if (log_open_pending_text_stream() != LOG_OK)
+    if (source != NULL && source->open != NULL && source->read != NULL &&
+        source->close != NULL && source->size != NULL)
+    {
+        open_ret = (source->open() == 0) ? 0 : -1;
+    }
+    else
+    {
+        open_ret = (log_open_pending_text_stream() == LOG_OK) ? 0 : -1;
+        source = NULL;   /* 回调不齐时按默认日志流处理 */
+    }
+    if (open_ret != 0)
     {
         return UPLOAD_HTTP_ERR_FILE;
     }
+    stream_opened = true;
 
     if (s_ctx.md5_enable)
     {
-        MD5Init(&md5);
+        mbedtls_md_init(&md5_ctx);
+        if (md5_info == NULL ||
+            mbedtls_md_setup(&md5_ctx, md5_info, 0) != 0 ||
+            mbedtls_md_starts(&md5_ctx) != 0)
+        {
+            mbedtls_md_free(&md5_ctx);
+            ret = UPLOAD_HTTP_ERR_PARAM;
+            goto cleanup;
+        }
+        md5_inited = true;
     }
 
     for (idx = 0U; idx < s_ctx.total_chunks; idx++)
     {
         read_len = 0;
-        if (log_read_pending_text_stream(s_chunk, UPLOAD_HTTP_CHUNK_SIZE, &read_len) != LOG_OK)
+        if (source != NULL)
         {
-            log_close_pending_text_stream();
-            return UPLOAD_HTTP_ERR_FILE;
+            if (source->read(s_chunk, UPLOAD_HTTP_CHUNK_SIZE, &read_len) != 0 || read_len < 0)
+            {
+                ret = UPLOAD_HTTP_ERR_FILE;
+                goto cleanup;
+            }
+        }
+        else if (log_read_pending_text_stream(s_chunk, UPLOAD_HTTP_CHUNK_SIZE, &read_len) != LOG_OK)
+        {
+            ret = UPLOAD_HTTP_ERR_FILE;
+            goto cleanup;
         }
         if (read_len == 0)
         {
             break;
         }
 
-        if (s_ctx.md5_enable)
+        if (md5_inited)
         {
-            MD5Update(&md5, s_chunk, (unsigned int)read_len);
+            (void)mbedtls_md_update(&md5_ctx, s_chunk, (size_t)read_len);
         }
 
         for (retry = 0; retry < UPLOAD_HTTP_CHUNK_RETRY_MAX; retry++)
         {
-            /* 断链或上次失败后先重连,再按同一 chunkIndex 续传 */
-            if ((s_ctx.need_reconnect != 0U) || (retry > 0))
-            {
-                if (upload_http_reconnect() != 0)
-                {
-                    vTaskDelay(50);
-                    continue;
-                }
-            }
-
             if (upload_http_post_chunk(idx, s_chunk, (uint16_t)read_len) == 0)
             {
                 break;
-            }
-
-            /* 发送/收包失败后标记重连;业务错误(有 HTTP 状态码)也短暂等待再试 */
-            if (s_ctx.status == 0)
-            {
-                s_ctx.need_reconnect = 1U;
             }
             if ((retry + 1) < UPLOAD_HTTP_CHUNK_RETRY_MAX)
             {
@@ -653,30 +511,46 @@ static int8_t upload_http_upload_chunks(void)
         }
         if (retry >= UPLOAD_HTTP_CHUNK_RETRY_MAX)
         {
-            DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] chunk %lu/%lu FAILED (status=%d)\n",
+            ESP_LOGD(TAG,"[UPLOAD] chunk %lu/%lu FAILED (status=%d)\n",
                    (unsigned long)idx, (unsigned long)s_ctx.total_chunks, s_ctx.status);
-            log_close_pending_text_stream();
-            return (s_ctx.status == 0) ? UPLOAD_HTTP_ERR_SEND : UPLOAD_HTTP_ERR_STATUS;
+            ret = (s_ctx.status == 0) ? UPLOAD_HTTP_ERR_SEND : UPLOAD_HTTP_ERR_STATUS;
+            goto cleanup;
         }
 
         done++;
-        DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] chunk %lu/%lu OK (%lu bytes)\n",
+        ESP_LOGD(TAG,"[UPLOAD] chunk %lu/%lu OK (%lu bytes)\n",
                (unsigned long)(idx + 1U), (unsigned long)s_ctx.total_chunks, (unsigned long)read_len);
     }
 
-    log_close_pending_text_stream();
-
     if (done != s_ctx.total_chunks)
     {
-        return UPLOAD_HTTP_ERR_FILE;
+        ret = UPLOAD_HTTP_ERR_FILE;
+        goto cleanup;
     }
 
-    if (s_ctx.md5_enable)
+    if (md5_inited)
     {
-        MD5Final(&md5, digest);
+        (void)mbedtls_md_finish(&md5_ctx, digest);
         upload_http_md5_to_hex(digest, s_ctx.md5_hex);
     }
-    return UPLOAD_HTTP_OK;
+
+cleanup:
+    if (md5_inited)
+    {
+        mbedtls_md_free(&md5_ctx);
+    }
+    if (stream_opened)
+    {
+        if (source != NULL)
+        {
+            source->close();
+        }
+        else
+        {
+            log_close_pending_text_stream();
+        }
+    }
+    return ret;
 }
 
 /*
@@ -709,23 +583,9 @@ static int8_t upload_http_do_finish(void)
 
     for (retry = 0; retry < UPLOAD_HTTP_CHUNK_RETRY_MAX; retry++)
     {
-        if ((s_ctx.need_reconnect != 0U) || (retry > 0))
-        {
-            if (upload_http_reconnect() != 0)
-            {
-                vTaskDelay(50);
-                continue;
-            }
-        }
-
-        if (upload_http_post_query(query, 0) == 0)
+        if (upload_http_post_query(query) == 0)
         {
             return (upload_http_api_ok() == 0) ? UPLOAD_HTTP_OK : UPLOAD_HTTP_ERR_RESPONSE;
-        }
-
-        if (s_ctx.status == 0)
-        {
-            s_ctx.need_reconnect = 1U;
         }
         if ((retry + 1) < UPLOAD_HTTP_CHUNK_RETRY_MAX)
         {
@@ -738,25 +598,21 @@ static int8_t upload_http_do_finish(void)
 
 /*
 *********************************************************************************************************
-*    函 数 名: upload_http_file_function
-*    功能说明: HTTP 三步分片上传入口(传输无关): start -> chunk -> finish。
-*              支持断点续传: 服务端 Connection: close / 链路断开后自动重连,
-*              沿用同一 uploadId 从失败分片继续上传。
-*    形    参: request 上传请求; transport 传输回调; http_status_code 输出状态码(可为 NULL)
+*    函 数 名: upload_http_file_function_ex
+*    功能说明: 通用 HTTP 三步分片上传入口(基于 esp_http_client): start -> chunk -> finish；
+*              source 为 NULL 时上传日志明文流，否则上传自定义数据源；全程持互斥锁防止并发冲突。
+*    形    参: request 上传请求; source 自定义数据源(可为 NULL);
+*              http_status_code 输出最近一次 HTTP 状态码(可为 NULL)
 *    返 回 值: UPLOAD_HTTP_OK 成功,其他为错误码。
 *********************************************************************************************************
 */
-int8_t upload_http_file_function(const upload_http_request_t *request,
-                                 const upload_http_transport_t *transport,
-                                 int *http_status_code)
+int8_t upload_http_file_function_ex(const upload_http_request_t *request,
+                                    const upload_http_source_t *source,
+                                    int *http_status_code)
 {
     uint32_t file_size = 0U;
     upload_param_t *param;
     int8_t ret;
-
-    /* 每次上传前从系统配置同步最新 IP、端口 */
-    upload_set_upload_addr();
-    param = (upload_param_t *)upload_get_infor_function();
 
     if (http_status_code != NULL)
     {
@@ -764,16 +620,20 @@ int8_t upload_http_file_function(const upload_http_request_t *request,
     }
 
     if ((request == NULL) ||
-        (request->upload_file_name == NULL) || (request->upload_file_name[0] == '\0') ||
-        (transport == NULL) || (transport->connect_fn == NULL) || (transport->send_fn == NULL) ||
-        (transport->recv_fn == NULL) || (transport->close_fn == NULL))
+        (request->upload_file_name == NULL) || (request->upload_file_name[0] == '\0'))
     {
         return UPLOAD_HTTP_ERR_PARAM;
     }
 
-    /* 初始化会话上下文(只上传日志明文流) */
+    upload_http_session_lock();
+
+    /* 每次上传前从系统配置同步最新 IP、端口 */
+    upload_set_upload_addr();
+    param = (upload_param_t *)upload_get_infor_function();
+
+    /* 初始化会话上下文 */
     memset(&s_ctx, 0, sizeof(s_ctx));
-    s_ctx.tp = transport;
+    s_ctx.via_rndis = request->via_rndis;
     snprintf(s_ctx.host, sizeof(s_ctx.host), "%u.%u.%u.%u",
              (unsigned int)param->ip[0], (unsigned int)param->ip[1],
              (unsigned int)param->ip[2], (unsigned int)param->ip[3]);
@@ -781,10 +641,21 @@ int8_t upload_http_file_function(const upload_http_request_t *request,
     s_ctx.file_name = request->upload_file_name;
     s_ctx.md5_enable = (request->finish_md5_enable != UPLOAD_HTTP_FINISH_MD5_DISABLE) ? 1U : 0U;
 
-    /* 日志明文总长度 -> 总分片数(至少 1 片) */
-    if (log_get_pending_text_size(&file_size) != LOG_OK)
+    /* 数据源总长度 -> 总分片数(至少 1 片) */
+    if (source != NULL)
     {
-        DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] get text size failed\n");
+        file_size = (source->size != NULL) ? source->size() : 0U;
+        if (file_size == 0U)
+        {
+            upload_http_session_unlock();
+            ESP_LOGD(TAG,"[UPLOAD] custom source size=0\n");
+            return UPLOAD_HTTP_ERR_FILE;
+        }
+    }
+    else if (log_get_pending_text_size(&file_size) != LOG_OK)
+    {
+        upload_http_session_unlock();
+        ESP_LOGD(TAG,"[UPLOAD] get text size failed\n");
         return UPLOAD_HTTP_ERR_FILE;
     }
     s_ctx.total_chunks = (file_size + UPLOAD_HTTP_CHUNK_SIZE - 1U) / UPLOAD_HTTP_CHUNK_SIZE;
@@ -792,36 +663,43 @@ int8_t upload_http_file_function(const upload_http_request_t *request,
     {
         s_ctx.total_chunks = 1U;
     }
-    DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] server=%s:%u size=%lu chunks=%lu\n",
+    ESP_LOGD(TAG,"[UPLOAD] server=%s:%u size=%lu chunks=%lu\n",
            s_ctx.host, s_ctx.port, (unsigned long)file_size, (unsigned long)s_ctx.total_chunks);
 
-    if (transport->connect_fn(s_ctx.host, s_ctx.port) != 0)
-    {
-        DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] connect server FAILED\n");
-        return UPLOAD_HTTP_ERR_CONNECT;
-    }
-    DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] connect server OK\n");
-
     ret = upload_http_do_start(request, file_size);
-    DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] step1 start ret=%d http_status=%d\n", ret, s_ctx.status);
+    ESP_LOGD(TAG,"[UPLOAD] step1 start ret=%d http_status=%d\n", ret, s_ctx.status);
     if (ret == UPLOAD_HTTP_OK)
     {
-        ret = upload_http_upload_chunks();
-        DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] step2 chunks ret=%d http_status=%d\n", ret, s_ctx.status);
+        ret = upload_http_upload_chunks(source);
+        ESP_LOGD(TAG,"[UPLOAD] step2 chunks ret=%d http_status=%d\n", ret, s_ctx.status);
     }
     if (ret == UPLOAD_HTTP_OK)
     {
         ret = upload_http_do_finish();
-        DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] step3 finish ret=%d http_status=%d\n", ret, s_ctx.status);
+        ESP_LOGD(TAG,"[UPLOAD] step3 finish ret=%d http_status=%d\n", ret, s_ctx.status);
     }
 
-    transport->close_fn();
-    DEBUG_ENABLE(DBG_UPLOAD_LOG,"[UPLOAD] final ret=%d http_status=%d\n", ret, s_ctx.status);
+    ESP_LOGD(TAG,"[UPLOAD] final ret=%d http_status=%d\n", ret, s_ctx.status);
 
     if (http_status_code != NULL)
     {
         *http_status_code = s_ctx.status;
     }
+    upload_http_session_unlock();
     return ret;
+}
+
+/*
+*********************************************************************************************************
+*    函 数 名: upload_http_file_function
+*    功能说明: 日志 HTTP 三步分片上传入口（保持原接口不变，内部复用通用入口默认日志数据源）。
+*    形    参: request 上传请求; http_status_code 输出最近一次 HTTP 状态码(可为 NULL)
+*    返 回 值: UPLOAD_HTTP_OK 成功,其他为错误码。
+*********************************************************************************************************
+*/
+int8_t upload_http_file_function(const upload_http_request_t *request,
+                                 int *http_status_code)
+{
+    return upload_http_file_function_ex(request, NULL, http_status_code);
 }
 /******************************************  (END OF FILE) **********************************************/

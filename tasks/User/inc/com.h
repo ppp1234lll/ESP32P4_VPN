@@ -2,11 +2,12 @@
 *********************************************************************************************************
 *    函 数 名: 通信组帧、命令解析与上报接口声明
 *    功能说明: com.h
-*    形    参: V1.0
+*    形    参: V1.1
 *    返 回 值: 通信组帧、命令解析与上报接口声明
 *    修改记录 :
 *        版本号   日期          作者     说明
 *        V1.0    2026-12-26   --       通信组帧、命令解析与上报接口声明
+*        V1.1    2026-12-31   --       新增 CONFIGURE_CAMERA_SNAPSHOT(0xB0) USB 摄像头抓拍并上传指令宏与处理函数声明
 *********************************************************************************************************
 */
 #ifndef _COM_H_
@@ -76,6 +77,7 @@
 #define CONFIGURE_NOW_TIME                  (0xB1) // 更新当前时间
 /* 文件上传 */
 #define CONFIGURE_UPLOAD_FILE               (0xB2) // 文件上传
+#define CONFIGURE_CAMERA_SNAPSHOT           (0xB0) // USB摄像头抓拍：拍照存SD卡并上传平台
 
 /* 通用错误码 */
 #define CR_DEVICE_NUMBER_ERROR              (0x70) // 设备编号错误
@@ -181,6 +183,7 @@ void com_deal_configure_snmp_oid(com_rec_data_t *buff,uint8_t len);
 int com_device_snmp_information(uint8_t *pdata, uint16_t *size);
 int com_device_ping_information(uint8_t *pdata, uint16_t *size);
 void com_deal_upload_file_function(com_rec_data_t *buff);
+void com_deal_camera_snapshot_function(com_rec_data_t *buff);  // 处理 USB 摄像头抓拍并上传指令(0xB0)
 
 // 接收(事件驱动, 双平台)
 void com_recevie_function_init(void);                            // 通信接收初始化(建帧队列)

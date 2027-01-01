@@ -12,6 +12,7 @@
 *********************************************************************************************************
 */
 #include "bsp_wdt.h"
+#include "esp_log.h"
 #include "esp_err.h"
 #include "esp_rom_sys.h"
 #include "esp_task_wdt.h"
@@ -19,6 +20,8 @@
 #include "freertos/task.h"
 #include <stdio.h>
 #include <stdatomic.h>
+
+static const char *TAG = "bsp_wdt";
 
 #define WDT_TEST_FEED_PERIOD_MS (500)       /* SGM706B 的硬件超时典型值为 1.6s */
 
@@ -168,7 +171,7 @@ void wdt_test(void)
         BaseType_t ret = xTaskCreate(wdt_test_task, "wdt_test", 4096, NULL, 5, &s_feed_task);
         ESP_ERROR_CHECK(ret == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     }
-    printf("WDT: task timeout=%d ms, WDI=GPIO%d, period=%d ms, feeds=%u\r\n",
+    ESP_LOGI(TAG, "WDT: task timeout=%d ms, WDI=GPIO%d, period=%d ms, feeds=%u",
            WDT_SW_ENABLE ? WDT_SW_TIMEOUT_MS : 0, WDT_HW_ENABLE ? WDT_HW_GPIO : -1,
            WDT_TEST_FEED_PERIOD_MS, atomic_load_explicit(&s_feed_count, memory_order_relaxed));
 }

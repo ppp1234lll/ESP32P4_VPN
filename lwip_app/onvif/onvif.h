@@ -106,9 +106,7 @@ uint8_t onvif_get_ipc_num(void);
 int8_t  onvif_match_camera_ip(uint8_t *ip);
 int8_t  onvif_match_ip(uint8_t *ip1, uint8_t *ip2);
 void    onvif_get_ipc_appoint_ip(char *buf, uint8_t id);
-void    onvif_get_ipc_mac_info(char *buff, uint8_t *mac, uint8_t cmd);
 void    onvif_get_ipc_model_info(char *buff, char *string, uint8_t cmd);
-void    onvif_get_ipc_brand_info(char *buff, uint8_t *brand, uint8_t cmd);
 void    onvif_get_ipc_param_info(char *buff, uint8_t *mac, char *model, uint8_t *brand, uint8_t cmd);
 void    onvif_search_start_function(void);
 
